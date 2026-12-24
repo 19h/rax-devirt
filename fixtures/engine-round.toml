@@ -1,0 +1,62 @@
+name = "engine-round"
+about = """
+One call of the pemvmt engine, a VM of another kind inside a Windows program.
+Setup from devirt.md, "A second engine". The two table pointers in the object
+are left null, as in the recorded runs, so the engine keeps its tables in low
+memory."""
+elf = "../../pemvmt/guest.elf"
+sha256 = "f13c60ffeb946124eabbfec66e7e3d29841ac03d0d0be677e4090e3c01b9a752"
+start = 0x14004f3d8
+stop = 0x1000000
+rflags = 0x2
+
+[registers]
+rsp = 0xe00000
+rcx = 0x1000000
+rdx = 0x1000400
+r8 = 882369257
+
+[[map]]
+start = 0
+len = 0xc0000
+why = "tables of 65,521 entries of 12 and of 2 bytes behind null pointers"
+
+[[map]]
+start = 0xdf0000
+len = 0x11000
+why = "stack"
+
+[[map]]
+start = 0x1000000
+len = 0x1000
+why = "the engine's object, 776 bytes, and the result at offset 0x400"
+
+[[patch]]
+at = 0xe00000
+bytes = "0000000100000000"
+why = "return address, equal to the stop address"
+
+[[input]]
+name = "a4"
+reg = ["r9"]
+size = 4
+
+[[input]]
+name = "a5"
+mem = 0xe00028
+size = 4
+
+[[output]]
+name = "object"
+mem = 0x1000000
+size = 776
+
+[[output]]
+name = "status"
+reg = ["rax"]
+size = 8
+
+[[output]]
+name = "word"
+mem = 0x1000400
+size = 4

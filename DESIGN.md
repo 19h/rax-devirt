@@ -1,0 +1,314 @@
+# devirt: design
+
+A cleanroom reimplementation of this project's analysis in one Rust crate. RAX
+executes, decodes and lifts. z3 proves. Nothing here needs Python, iced-x86 or
+IDA at run time. Results and limits are in the [guide](../devirt.md#the-rust-crate),
+the sequence of work in the [log](../progress.md).
+
+Pinned: RAX commit `2fb910cee326b180f34e2a981c46cd85bb6a9bd9` in `../rax`, used
+in place and not modified. Crate `z3` `=0.25.0` with only the feature `vendored`,
+which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
+
+## Rules
+
+- **Cleanroom.** The old `*.py`, `experiment/src/` and `blog/companion` stay
+  closed. The design comes from RAX's sources and the project's documents.
+  Documented answers appear only in tests. What belongs to one program (start,
+  stop, inputs, stubs) is in its file under `fixtures/`, never in the code.
+- **File edits.** Files are changed with editing tools, not by shell commands:
+  no `sed -i`, no `cargo add`, no `cargo fmt` (only `cargo fmt --check`).
+- **Refuse rather than guess.** An operation, hint, width or prefix that is not
+  known is an error. So is a solver without an answer: *Unknown* is never taken
+  for a proof.
+
+## Modules, from the bottom up
+
+| Module | What it does |
+|---|---|
+| `word` | Operations on words of 1 to 64 bits, as functions on numbers. Evaluation and constant folding use them. The z3 encoding is written a second time in `smt` and tested against them. |
+| `micro` | `Micro`, one instruction as a list of `Uop` and a `Flow`. Says everything that SMIR leaves to its reader: the push of CALL, the target of RET, partial registers, undefined results (`Undef`), faults (`Require`), values that must stay fixed (`Pin`), outside values (`External`). `Micro::check` enforces single assignment, widths and definition before use. |
+| `lift` | From SMIR to `Micro`. Refuses what RAX is known to get wrong, including mistakes that its lifter and interpreter share (`Head::shared_mistake`). |
+| `term` | `Graph`, a graph of terms in which equal terms are one node. Children have smaller ids than parents, so every pass over it is a loop. Keeps the bits of each term that are the same for all inputs. |
+| `rules` | Rewrite rules, applied when a term is built. Each has a name, and a test reads the names back from the source and demands proofs for every one of them. |
+| `smt` | Questions to z3 in QF_BV, one context for each. A model is evaluated with `Graph::eval` before it counts. |
+| `mem` | Pages with a number and possibly a term for every byte. |
+| `cpu`, `exec` | The registers as numbers. RAX's direct interpreter, one instruction at a time, with its memory accesses. |
+| `machine` | Executes a `Micro` on numbers and terms at once and records what the path depends on. |
+| `lockstep` | Runs a machine beside RAX. After every instruction all registers, flags and accesses must be the same. |
+| `fixture` | A program to run, from a TOML file and an ELF file with a known hash. |
+| `segment` | The effect of a stretch of a program from a state in which some places are variables. |
+| `loops`, `model`, `summary` | Finds the loop of a trace, describes the program by paths from the start and from the head of the loop, and finds closed forms. |
+| `explore` | One run with all inputs as variables, the other side of each of its decisions, and rules that hold on both sides of one. |
+| `general` | Makes a question easier for z3 by replacing products and compared sums with variables. |
+| `slice` | Walks a recording backwards, bit by bit, and tests what it kept by running it again. |
+| `divide` | Recognises a multiplication by a reciprocal as a division, with an integer proof. |
+| `formula` | One run with all inputs as variables, table loads kept as lookups and short branches merged, and what it assumes. Tests the result against RAX on other inputs and asks z3 about each assumption. |
+| `detect` | Finds the primitives and dispatchers of an engine from such a run, by how its calls behave. |
+| `show` | Terms as text. |
+| `capture` | Runs a whole Linux program in RAX up to an address and writes its memory and registers as a fixture. |
+
+## Contracts
+
+**Machine.** Every number equals RAX's, or the run ends with an error. Nothing
+is promised for a run that is continued after a difference. Every term has that
+number as its value under `values()`. For every other assignment of the
+variables that satisfies all `constraints()`, and for which no term fails, the
+program comes to the end of the run in the state that the terms give. It
+executes the same instructions on the way, unless branches were merged. Then it
+may skip a block that this run went through, or go through one that this run
+skipped, and the number of instructions differs.
+
+**Conditions.** A condition is recorded in the smallest form that is equivalent
+on the path so far. In virtualized code nearly every condition is a function of
+one bit, because the address of the next handler is computed from one of two
+constants. `Graph::deciding_bit` finds that bit. The bit is recorded, and every
+term that the condition fixes becomes a number at the end of the instruction.
+
+**Lookups and merged branches.** By default the machine follows the one path
+of its run. A `Policy` widens that in two ways. A load whose address depends on
+a variable stays a load from the initial image if `Graph::bounds` puts every
+address it can have in mapped pages and the run has stored to none of those
+bytes. A conditional branch forward over at most `merge` instructions that each
+just go on to the next, without a value from outside, is merged. If the run
+executes the block, its stores are noted so that they can be taken back. If it
+skips the block, the machine executes it alone, with no executor to compare
+against. Then every register, flag and stored byte that differs becomes
+`skipped ? before : after`. A block that adds a condition or faults makes the
+branch a condition after all, and what it stored is taken back, so a table that
+it wrote to is as good as before. A branch over another branch is a condition.
+
+A merged branch is right only if both ways go on to the instruction after the
+block. So the branch is a condition if the run can end in the block. The machine
+must know the end for that: `Lockstep::run` and `run_and_watch` take it as an
+address, and `run_with`, where a closure decides, merges nothing. The branch is
+also a condition as soon as the block stores to a page that can be executed,
+whether the bytes were translated or not. That gives up merges where a program
+keeps data in such a page. Code bytes that a merged branch has made depend on a
+variable stop the run.
+
+A run that its limit has cut may be continued to another end. If the run was
+there before it was cut, every input that satisfies the constraints was there as
+often, and the terms give the state of the next time. If a branch over that end
+was merged before the cut, it depends on the input how often. Then the end is
+refused, also when the caller asks again. A closure could have ended the run in
+any block, so it cannot end a run that merged a branch before it was cut.
+
+**Formulas.** For every input that satisfies all assumptions of a `Formula` the
+program comes to the same end, and the outputs hold. A formula can also depend
+on variables that are no inputs: what the architecture leaves undefined, and
+what comes from outside. `Formula::others` names them, and the statement is then
+only about runs in which they have the values that they had in the formula's own
+run. An assumption counts as proved only if z3 answers that its negation has no
+solution. All others are tested: `Formula::check` runs RAX on other inputs and
+compares every output word and every assumption. Each input gets a result. If the
+program faults, goes on for too long or does what cannot be translated or
+followed, that is the result, with the reason. So it is if an output is undefined
+there: the result has RAX's number and names the variable. If the run failed, the
+variables behind the registers and flags of the instruction where it did are
+named as well, because one of them can be the reason. Only a difference between
+RAX and the translation is an error of the whole call. An input that violates no
+assumption and still ends differently contradicts the formula
+(`Check::contradicts`), and the command lists it by itself.
+
+A run is given up after ten times the instructions of the formula's own run, at
+least 100,000. A loop that decides about something undefined in every round is
+slow, because every decision is one more condition. So a run is also given up
+once it has more than 10,000 conditions. Neither happens before an input that
+satisfies all assumptions must be at the end.
+
+**Detection.** A primitive is a leaf that computes through tables or merged
+branches: no call of it makes a call or adds a condition, and at least one keeps
+a load as a lookup or merges a branch. Other arithmetic makes no difference. A
+leaf that would be one but for its conditions is listed separately. Leaves that
+only calculate or only decide are in neither list, and what the caller has
+decided before is no condition of the leaf. A dispatcher is one indirect call
+that reaches at least eight functions. Calls are matched by the place of the
+return address on the stack: a return ends the call whose address it takes from
+there, or from higher up if the function moved it. A call whose return address
+is off the stack when the next call is made does not come back, as with
+`call $+5; pop`. If the address was stored to its place again before that, it is
+on the stack. Being left there in memory is not enough. A call that does not come
+back counts for nothing except that the calls and the conditions that it made
+keep its function from being a primitive. A function that calls
+others while its return address is elsewhere, or that goes on with a stack at a
+higher address, is not followed. Nothing in the module names an address or an
+instruction of a particular engine.
+
+**Undefined values.** What the architecture leaves undefined becomes a fresh
+variable, made when it is first used, with RAX's choice as its value. A result
+or a path that depends on one is an error in `model`.
+
+**Rewrite rules.** A rule is an identity for every value of its variables at every
+width it accepts. It may drop a load that would have failed, and never adds one.
+One request to build a term makes a limited number of new nodes (`FIELD_NODES`).
+Without the limit, chains of rotations grew exponentially.
+
+**Model.** `recover` cuts the program at the head of its loop. The numbers that
+are the same in every round form the frame. The other places become variables.
+A path that ends at the head must leave the frame as it was, otherwise the place
+it changed becomes a variable and everything starts again. z3 is asked for
+values that no known path covers. They are run, and give another path, until
+there are none. So the paths describe every run, not only the ones made.
+
+**Trails.** A trail holds the decisions of one run and a formula for each output.
+The formulas hold for every input for which all decisions fall the same way.
+`turn` looks for an input that agrees with all earlier decisions and differs in
+one. It tries a few near the old one and then asks z3. The program is run with it
+in RAX and has to leave the path exactly at the instruction that decides. The
+decisions do not show that, because one instruction can make several, and how
+many depends on how they fall. So the conditions of the new run are evaluated on
+the old input, and the first one that does not hold has to be at that
+instruction.
+
+*Never* means that no input within the limits of the fixture agrees with the
+earlier decisions and differs in this one, or no input at all if the limits are
+not used. If a decision depends on an input that is itself outside them, the
+question makes no sense and is refused. A run that faults, does not end, needs
+something that is not translated or depends on an undefined value or on RDTSC has
+no formulas. It is reported for its side, with the input and the reason. If RAX
+and the translation differ, there is no report at all. Without an answer from z3
+the outcome is *Unknown*. What CPUID returned is assumed to stay as it was. Every
+trail has a list of these values of its own, because the question that is put to
+CPUID can be another one on each.
+
+**Rules.** Two trails that part at one decision and agree in all others give one
+rule for both sides, for all inputs that satisfy the other decisions.
+
+**Slices.** An instruction is kept if it writes a bit that something kept reads.
+There are four answers to what a result depends on: the formulas alone, with the
+conditions of the path, with every value on the way, or with everything. The
+conditions are the reduced ones, so the many steps that only compute the address
+of the next handler drop out. The last two answers also say where constants come
+from. An instruction that the run has written itself is one of them, so they
+follow its bytes back to the stores. A check runs the kept instructions again
+with random bits everywhere else. It is evidence and no proof: a missing bit
+passes if the random one is right by chance, or if it changes nothing for this
+input. `devirt slice` makes 16 checks by default. With mistakes planted in short
+random programs, they found every missing bit that 300 checks find, and 99.7
+percent of the missing instructions.
+
+**Captures.** The guest runs in RAX's Linux mode with a time stamp counter that
+counts instructions and a fixed seed, so a capture can be repeated byte for byte
+with the same libraries. That does not hold for a program that asks for the time
+of day or for the processor time it has used, or that sets a timeout, because
+those are the host's. Debug register 0 of the emulated processor stops every
+thread of the program at the address, and the SIGTRAP that follows is taken back
+before the guest sees it. A thread has arrived when its last system call has
+returned, it has no signal to take, and the page can be executed. A guest that
+sleeps is waited for, a minute in all. Pages that it never touched are read from
+their file and not through the guest, and one that cannot be read is an error.
+
+**Rounds.** A term `m` over the state counts the rounds left if the body is
+taken exactly when `m` is not 0, and `m` is less by one after it. Both are
+proved for every state, so by induction the loop ends after `m` rounds.
+
+**Integer proofs.** Within the default limits z3 proves the reciprocal of 1,000
+for dividends below 2^16 and gives up from 2^18 on.
+`divide` proves such a multiplication equal to a division for every 64-bit input
+with a bound on exact integers. The argument is in the module's documentation. It
+is a different kind of proof from the others and only changes what is printed.
+
+**z3.** `Limits` bounds work, time, memory and size of a query. The memory limit
+is the solver's own `max_memory`, at which it gives up in good order. z3 checks
+it only while it solves, so a query of more than `Limits::terms` terms is not put
+at all, and nothing else is done with it before. `smt::size` is an upper bound of
+the terms that the encoder makes: up to 7 for most operations and 258 for a
+64-bit bit scan, more if a load can fail, and four for each entry of a table that
+is written down. The global `memory_max_size` is only a backstop: when z3 runs
+into that one, the z3 crate panics, every later query of the process fails and it
+may crash.
+
+z3 counts the memory of all queries of the process together. So a query waits
+until all that go on hold no more than 2,000,000 terms with it, and queries are
+served in the order in which they come. The terms need up to 800 bytes each,
+1.5 GiB of the 6 GiB. While z3 solves, one of its tables can double between two
+looks at the limit, so it can hold twice the 2 GiB that a query may have. The
+most that was measured is 4.2 GiB. A query that ran out of memory while others
+went on is put again when it is alone. The queries of other threads can therefore
+delay an answer but not change it, except through the limit in seconds. Threads
+that have put a query before keep about 17 MiB of z3's count each until they end.
+
+z3 uses an incremental solver from the second call of a query on. After it has
+run out of memory, that solver is damaged and calls impossible questions
+possible. By default z3 lets another solver answer the call that failed and then
+goes back to the damaged one (`solver2_unknown`). The crate turns this off, so
+the call fails and the query is *Unknown*.
+
+A question is made general first (`general`). The time for that can grow with the
+square of its size, so it looks at 50,000,000 nodes at most, and the sums that
+are left then keep their form. This is no limit in seconds, because the form of a
+question must not depend on the machine.
+
+## Known limits
+
+- One loop. A sample input has to go round it at least twice, always on the same
+  path or in a repeating pattern. Nested loops are not cut.
+- Not translated: VEX, EVEX and XOP, x87, string instructions, CMPXCHG and other
+  atomic read-modify-write operations, SHLD and SHRD on 16 bits in memory with a
+  count that may exceed 16, near branches with 66h, MOVSXD without REX.W.
+- Misaligned accesses do not fault when AC is set. A run ends if POPF sets AC or
+  TF, and a fixture cannot start with either.
+- CPUID answers from RAX's profile (signature `0x6F1`). RDTSC and CPUID give
+  variables of their own. A trail through a decision on them holds for this
+  profile only.
+- `explore` follows one path at a time and joins trails in pairs. It does not
+  list all paths of a program with several independent decisions.
+- A capture is not a checkpoint. It has no open files, no other threads, and no
+  x87 state or upper halves of YMM registers, which the crate does not model.
+  `capture` stops the threads of the program itself, but not a child that it
+  forks, nor a thread that comes to the address from an IRET that sets RF or from
+  an instruction that loads SS.
+
+## Facts about RAX that the design depends on
+
+- `X86_64Lifter::lift_insn` returns operations, length and control flow
+  (`rax/src/smir/lift/mod.rs`). A near CALL has no operation for the push. The
+  target of RET is the result of its first operation
+  (`rax/src/smir/lift/x86_64/scalar/control_flow.rs`).
+- `SmirInterpreter` is not used. It differs from the direct interpreter on BSF
+  and BSR of 0, on the carry across INC and DEC, and on CALL and RET.
+- Accesses come from the direct interpreter's own records
+  (`rax/src/isa/x86_64/memory.rs`), which hold 8 bytes. A 16-byte move is two
+  records. The JIT is not compiled in.
+- Defects are listed in the findings [F42](../findings.md#f42) and
+  [F43](../findings.md#f43).
+
+## Building
+
+Linux on x86-64, Rust 1.95 or later, and for z3 a C++20 compiler, CMake 3.26 or
+later and Python 3. The binary needs `libstdc++`. Clear `RUSTFLAGS`, `CFLAGS` and
+`CXXFLAGS` first, so that results do not depend on `-march=native`:
+
+```sh
+env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo build --release
+env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test
+env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --test native -- --ignored --nocapture
+```
+
+The last one compares translations with the processor it runs on. It needs
+ptrace, takes 20 seconds, and depends on the processor. `NATIVE_SEED` and
+`NATIVE_SECONDS` change what it tries.
+
+## What the tests establish
+
+| Test | Statement |
+|---|---|
+| `rules::tests::every_rule_is_exercised_and_proved` | Every rule: all values of small inputs, chosen values at 40 or more widths, and proofs by z3 of some of its uses |
+| `rules::tests::folding_evaluation_and_z3_agree` | Random programs: a separate reference, evaluation, folding and z3 give the same values |
+| `lift::tests::every_translation_agrees_with_rax` | Every encoding that is accepted, from four opcode maps with 28 combinations of prefixes, in 24 states each. Undefined results are compared with a second table made from the manual |
+| `lift::tests::terms_predict_other_states` | Terms from one state predict RAX in another on the same path |
+| `lift::tests::planted_mistakes_are_found`, `lockstep::tests::a_replay_finds_planted_mistakes` | The two comparisons notice mistakes that are planted on purpose |
+| `tests/native.rs` (ignored by default) | Translations against the processor |
+| `tests/replay.rs` | Recorded instruction counts and results of six fixtures, and planted faults |
+| `tests/recover.rs` | Fibonacci and factorial for every input, with altered specifications that must fail and counterexamples that are replayed in RAX |
+| `tests/pairs.rs` | Random pairs of instructions, where the second uses what the first one wrote |
+| `tests/checkout.rs` | The order program in three fixtures: 30 orders, 84 predicted fields of held-out orders, the same formulas and decisions in all builds, both sides of every decision, the credit rule with 39 probes, slices, and altered formulas that must fail |
+| `tests/checkout.rs`, `a_new_capture_is_the_same` (ignored by default) | A new capture of the packed program equals the stored one, and the program prints the quote that the replays give. Takes a minute |
+| `show::reader::what_is_printed_means_the_same` | Random terms are printed, read back by a separate parser, and have the same values as before |
+| `machine::branches::merged_branches_predict_other_inputs` | Random programs with short branches, tables and code that they change: terms from one run, with branches merged and loads kept as lookups, give what a new run in RAX gives for every other input that satisfies the conditions. Some runs end in the middle of the program, and some are made in pieces |
+| `machine::edges` | Small programs for each limit of merged branches and lookups: where a branch or a load has to be a condition, and that it is none just before that. Which ends are refused after a run was cut |
+| `tests/engine.rs` | The engine round from one run: 75 inputs with no differing output and no violated assumption, the step count of each, each assumption proved or tested. The detector finds the six primitives and the dispatcher, and nothing in the other fixtures |
+
+Step counts, final values and formulas on held-out inputs belong to the binary
+and must match the record exactly. Sizes of slices and graphs belong to a tool
+and are not compared.

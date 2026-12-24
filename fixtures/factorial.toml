@@ -1,0 +1,28 @@
+name = "factorial"
+about = """
+Native control without a VM (experiment/factorial.s): a loop that multiplies by
+a 32-bit counter, with an unrelated addition to r8. Setup from
+experiment/README.md."""
+elf = "../../experiment/factorial"
+sha256 = "e5f5b3bad504fa19a5f9427d0da2c87d86715278c059eab3ba8ec2a76ac8aa17"
+start = 0x401000
+stop = 0x40101c
+rflags = 0x2
+
+[registers]
+rsp = 0xf00000
+
+[[map]]
+start = 0xeff000
+len = 0x2000
+why = "stack"
+
+[[input]]
+name = "n"
+reg = ["rdi"]
+size = 8
+
+[[output]]
+name = "result"
+mem = 0x402000
+size = 8

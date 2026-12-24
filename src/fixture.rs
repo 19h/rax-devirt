@@ -1,0 +1,814 @@
+//! A program region to replay, described by a TOML file.
+//!
+//! A manifest names a binary by hash and states everything a replay depends on
+//! and the binary does not say: where to start and stop, the registers, extra
+//! memory, patched bytes, and which places are inputs and outputs. Results are
+//! not part of it. What a run should produce is known only to the tests.
+//!
+//! Paths in a manifest are relative to it.
+
+use crate::cpu::Cpu;
+use crate::machine::{InputError, Machine};
+use crate::mem::{Denied, Image, PAGE, Prot};
+use crate::micro::{Flag, Reg};
+use crate::term::TermId;
+use crate::word;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, thiserror::Error)]
+pub enum FixtureError {
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{path}: {what}")]
+    Invalid { path: PathBuf, what: String },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub name: String,
+    /// What the region is and where the setup comes from.
+    pub about: String,
+    pub elf: PathBuf,
+    /// SHA-256 of the binary, in hexadecimal.
+    pub sha256: String,
+    /// Address of the first instruction.
+    pub start: u64,
+    /// The run ends when it is about to execute this address.
+    pub stop: u64,
+    /// Initial RFLAGS.
+    pub rflags: u64,
+    /// Initial registers by name. Every other register is 0.
+    #[serde(default)]
+    pub registers: BTreeMap<String, u64>,
+    /// Zeroed memory that the binary does not provide.
+    #[serde(default)]
+    pub map: Vec<Region>,
+    /// Bytes that differ from the binary.
+    #[serde(default)]
+    pub patch: Vec<Patch>,
+    #[serde(default)]
+    pub input: Vec<Place>,
+    #[serde(default)]
+    pub output: Vec<Place>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Region {
+    pub start: u64,
+    pub len: u64,
+    pub why: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Patch {
+    pub at: u64,
+    /// Hexadecimal digits.
+    pub bytes: String,
+    pub why: String,
+}
+
+/// A named place in the state: a register or a range of memory. An input can
+/// also be several registers that hold the same value.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Place {
+    pub name: String,
+    /// Registers by name, one byte or more from the low end.
+    #[serde(default)]
+    pub reg: Vec<String>,
+    /// Address, if the place is in memory.
+    pub mem: Option<u64>,
+    /// Size in bytes. More than 8 is only possible in memory.
+    pub size: u64,
+    /// Names for words of a place in memory.
+    #[serde(default, rename = "field")]
+    pub fields: Vec<Field>,
+}
+
+/// A name for a word of eight bytes, or for several at equal distances. They
+/// are called `name[0]`, `name[1]` and so on.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Field {
+    pub name: String,
+    /// Distance of the first one from the start of the place in bytes.
+    pub at: u64,
+    pub times: Option<u64>,
+    /// Distance from one to the next.
+    #[serde(default)]
+    pub every: u64,
+    /// The smallest and the largest value that the program around the region
+    /// lets through. A replay does not look at them.
+    #[serde(default)]
+    pub min: u64,
+    #[serde(default = "largest")]
+    pub max: u64,
+}
+
+fn largest() -> u64 {
+    u64::MAX
+}
+
+/// A part of a [`Place`] that is treated as one number.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Word {
+    pub name: String,
+    /// Width in bits: 64, or less in a register or at the end of the place.
+    pub width: u8,
+    /// See [`Field::min`].
+    pub min: u64,
+    pub max: u64,
+}
+
+/// The bits of RFLAGS that can be set at the start: those of [`Flag`], the one
+/// that always is, IF, IOPL, NT and ID.
+///
+/// A program can also set TF and AC. The first interrupts it after every
+/// instruction and the second makes misaligned accesses fault, neither of
+/// which is modelled. RF is never set between two instructions.
+const POSSIBLE_FLAGS: u64 = Flag::RFLAGS_MASK | 1 << 1 | 1 << 9 | 3 << 12 | 1 << 14 | 1 << 21;
+
+/// A fixture that is ready to run.
+#[derive(Clone)]
+pub struct Fixture {
+    pub manifest: Manifest,
+    pub image: Image,
+    pub cpu: Cpu,
+}
+
+impl Fixture {
+    pub fn load(path: &Path) -> Result<Fixture, FixtureError> {
+        let text = String::from_utf8(read(path)?).map_err(|_| invalid(path, "not UTF-8"))?;
+        let manifest = toml::from_str(&text).map_err(|e| invalid(path, e.to_string()))?;
+        Fixture::new(manifest, path)
+    }
+
+    /// `path` is where the manifest is, or would be.
+    pub fn new(manifest: Manifest, path: &Path) -> Result<Fixture, FixtureError> {
+        let elf_path = path.parent().unwrap_or(Path::new(".")).join(&manifest.elf);
+        let elf = read(&elf_path)?;
+        let hash = hex(&Sha256::digest(&elf));
+        if hash != manifest.sha256 {
+            let what = format!("SHA-256 is {hash}, the manifest says {}", manifest.sha256);
+            return Err(invalid(&elf_path, what));
+        }
+        let mut image = load_elf(&elf).map_err(|what| invalid(&elf_path, what))?;
+        for region in &manifest.map {
+            image
+                .try_map_zero(region.start, region.len, Prot::DATA)
+                .map_err(|e| invalid(path, format!("bad region: {e}")))?;
+        }
+        for patch in &manifest.patch {
+            let bytes = unhex(&patch.bytes)
+                .ok_or_else(|| invalid(path, format!("bad patch bytes {:?}", patch.bytes)))?;
+            image
+                .write(patch.at, &bytes)
+                .map_err(|a| invalid(path, format!("patch of unmapped address {a:#x}")))?;
+        }
+        let mut cpu = Cpu {
+            pc: manifest.start,
+            ..Cpu::default()
+        };
+        let bad = manifest.rflags & !POSSIBLE_FLAGS;
+        if bad != 0 {
+            let what = format!("rflags has bits that a replay does not allow: {bad:#x}");
+            return Err(invalid(path, what));
+        }
+        cpu.set_rflags(manifest.rflags);
+        for (name, &value) in &manifest.registers {
+            cpu.set(register(name).map_err(|e| invalid(path, e))?, value);
+        }
+        for place in manifest.input.iter().chain(&manifest.output) {
+            place.check(&image).map_err(|e| invalid(path, e))?;
+        }
+        check_together(&manifest).map_err(|e| invalid(path, e))?;
+        Ok(Fixture {
+            manifest,
+            image,
+            cpu,
+        })
+    }
+
+    pub fn input(&self, name: &str) -> Option<&Place> {
+        self.manifest.input.iter().find(|p| p.name == name)
+    }
+
+    pub fn output(&self, name: &str) -> Option<&Place> {
+        self.manifest.output.iter().find(|p| p.name == name)
+    }
+
+    /// Give an input of up to eight bytes a value.
+    pub fn set(&mut self, name: &str, value: u64) -> Result<(), String> {
+        let size = self.input(name).ok_or(format!("no input {name:?}"))?.size;
+        if size > 8 || size < 8 && value >> (8 * size) != 0 {
+            return Err(format!("{value:#x} does not fit input {name:?}"));
+        }
+        self.set_bytes(name, &value.to_le_bytes()[..size as usize])
+    }
+
+    /// Give an input a value, byte by byte.
+    pub fn set_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let place = self
+            .input(name)
+            .ok_or(format!("no input {name:?}"))?
+            .clone();
+        if place.size != bytes.len() as u64 {
+            let have = bytes.len();
+            let want = place.size;
+            return Err(format!("input {name:?} takes {want} bytes, not {have}"));
+        }
+        if let Some(at) = place.mem {
+            return self
+                .image
+                .write(at, bytes)
+                .map_err(|a| format!("input {name:?} covers unmapped address {a:#x}"));
+        }
+        let keep = u64::MAX.checked_shl(8 * place.size as u32).unwrap_or(0);
+        let mut word = [0; 8];
+        word[..bytes.len()].copy_from_slice(bytes);
+        for name in &place.reg {
+            let r = register(name)?;
+            let value = self.cpu.reg(r) & keep | u64::from_le_bytes(word);
+            self.cpu.set(r, value);
+        }
+        Ok(())
+    }
+
+    /// The words of all inputs. Every list of input values has this order.
+    pub fn input_words(&self) -> Vec<Word> {
+        let inputs = &self.manifest.input;
+        inputs.iter().flat_map(Place::words).collect()
+    }
+
+    /// The words of all outputs.
+    pub fn output_words(&self) -> Vec<Word> {
+        let outputs = &self.manifest.output;
+        outputs.iter().flat_map(Place::words).collect()
+    }
+
+    /// Value of every word of the inputs.
+    pub fn values(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for place in &self.manifest.input {
+            let mut at = 0;
+            for word in place.words() {
+                let n = word.width as usize / 8;
+                let mut bytes = [0; 8];
+                match place.mem {
+                    None => {
+                        let value = self.cpu.reg(place.registers()[0]).to_le_bytes();
+                        bytes[..n].copy_from_slice(&value[..n]);
+                    }
+                    Some(start) => {
+                        let value = self.image.read(start + at, n);
+                        bytes[..n].copy_from_slice(&value.expect("checked with the manifest"));
+                    }
+                }
+                out.push(u64::from_le_bytes(bytes));
+                at += n as u64;
+            }
+        }
+        out
+    }
+
+    /// Give every word of the inputs a value.
+    pub fn set_values(&mut self, values: &[u64]) {
+        let mut values = values.iter();
+        for place in self.manifest.input.clone() {
+            let mut bytes = Vec::new();
+            for word in place.words() {
+                let value = values.next().expect("one value for each word");
+                assert_eq!(value & !word::mask(word.width), 0, "{}", word.name);
+                bytes.extend(&value.to_le_bytes()[..word.width as usize / 8]);
+            }
+            let set = self.set_bytes(&place.name, &bytes);
+            set.expect("checked with the manifest");
+        }
+        assert!(values.next().is_none(), "one value for each word");
+    }
+
+    /// Turn all inputs into variables, in the order of [`Fixture::input_words`].
+    pub fn symbolize(&self, machine: &mut Machine) -> Result<(), InputError> {
+        for place in &self.manifest.input {
+            place.symbolize(machine)?;
+        }
+        Ok(())
+    }
+
+    /// A term for every word of the outputs.
+    pub fn results(&self, machine: &mut Machine) -> Result<Vec<TermId>, Denied> {
+        let mut out = Vec::new();
+        for place in &self.manifest.output {
+            out.extend(place.terms(machine)?);
+        }
+        Ok(out)
+    }
+}
+
+/// What a place cannot know by itself: names say which one is meant, no two
+/// inputs share a byte, and an output is one register.
+fn check_together(manifest: &Manifest) -> Result<(), String> {
+    for places in [&manifest.input, &manifest.output] {
+        let mut names = BTreeSet::new();
+        for place in places {
+            let mut own: Vec<String> = place.words().into_iter().map(|w| w.name).collect();
+            // Only the single word of a place is the same thing as the place.
+            if own.len() > 1 || own[0] != place.name {
+                own.push(place.name.clone());
+            }
+            for name in own {
+                if names.contains(&name) {
+                    return Err(format!("two inputs or two outputs are called {name:?}"));
+                }
+                names.insert(name);
+            }
+        }
+    }
+    let mut registers = Vec::new();
+    let mut memory = Vec::new();
+    for place in &manifest.input {
+        for (name, reg) in place.reg.iter().zip(place.registers()) {
+            if registers.contains(&reg) {
+                return Err(format!("{name} is an input twice"));
+            }
+            registers.push(reg);
+        }
+        memory.extend(place.mem.map(|at| (at, at + (place.size - 1), &place.name)));
+    }
+    memory.sort();
+    if let Some(two) = memory.windows(2).find(|two| two[1].0 <= two[0].1) {
+        let [a, b] = [two[0].2, two[1].2];
+        return Err(format!("the inputs {a:?} and {b:?} overlap"));
+    }
+    match manifest.output.iter().find(|place| place.reg.len() > 1) {
+        Some(place) => Err(format!("the output {:?} has two registers", place.name)),
+        None => Ok(()),
+    }
+}
+
+impl Place {
+    fn check(&self, image: &Image) -> Result<(), String> {
+        let name = &self.name;
+        match (self.mem, self.reg.len()) {
+            (Some(_), 0) => {}
+            (None, 1..) if (1..=8).contains(&self.size) => {}
+            _ => return Err(format!("{name:?} is neither registers nor memory")),
+        }
+        for reg in &self.reg {
+            register(reg)?;
+        }
+        if let Some(at) = self.mem {
+            let last = self.size.checked_sub(1).and_then(|n| at.checked_add(n));
+            let last = last.ok_or(format!("{name:?} has no size or wraps"))?;
+            let mut pages = (at..=last).step_by(PAGE).chain([last]);
+            if let Some(a) = pages.find(|&a| !image.is_mapped(a)) {
+                return Err(format!("{name:?} covers unmapped address {a:#x}"));
+            }
+        }
+        let mut named = BTreeSet::new();
+        for field in &self.fields {
+            let bad = |what: &str| Err(format!("field {:?} of {name:?} {what}", field.name));
+            if self.mem.is_none() || field.min > field.max {
+                return bad("is not in memory or accepts nothing");
+            }
+            let times = field.times.unwrap_or(1);
+            if !(1..=self.size).contains(&times) || times > 1 && field.every == 0 {
+                return bad("has no number or no distance");
+            }
+            for i in 0..times {
+                let at = i
+                    .checked_mul(field.every)
+                    .and_then(|n| n.checked_add(field.at));
+                match at {
+                    Some(at) if at % 8 == 0 && at < self.size && self.size - at >= 8 => {
+                        if !named.insert(at) {
+                            return bad("covers a word that has a name");
+                        }
+                    }
+                    _ => return bad("is not a word of it"),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The registers of the place.
+    pub fn registers(&self) -> Vec<Reg> {
+        let find = |name| Reg::from_name(name).expect("checked when the manifest was read");
+        self.reg.iter().map(|name| find(name)).collect()
+    }
+
+    /// The bytes that a machine holds in the place.
+    pub fn read(&self, machine: &mut Machine) -> Result<Vec<u8>, Denied> {
+        if let Some(at) = self.mem {
+            return machine.mem.read(at, self.size as usize);
+        }
+        let value = machine.cpu.reg(self.registers()[0]);
+        Ok(value.to_le_bytes()[..self.size as usize].to_vec())
+    }
+
+    /// The words of the place, the lowest first. In memory they have eight
+    /// bytes where possible, and those without a name are called after their
+    /// distance from the start. A register is one word.
+    pub fn words(&self) -> Vec<Word> {
+        if self.mem.is_none() {
+            let width = 8 * self.size as u8;
+            return vec![Word {
+                name: self.name.clone(),
+                width,
+                min: 0,
+                max: word::mask(width),
+            }];
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < self.size {
+            let n = [8, 4, 2, 1].into_iter().find(|&n| at + n <= self.size);
+            let n = n.expect("one byte fits");
+            let name = if n == self.size {
+                self.name.clone()
+            } else {
+                format!("{}[{at}]", self.name)
+            };
+            out.push(Word {
+                name,
+                width: 8 * n as u8,
+                min: 0,
+                max: word::mask(8 * n as u8),
+            });
+            at += n;
+        }
+        for field in &self.fields {
+            for i in 0..field.times.unwrap_or(1) {
+                let word = &mut out[((field.at + i * field.every) / 8) as usize];
+                word.name = match field.times {
+                    None => field.name.clone(),
+                    Some(_) => format!("{}[{i}]", field.name),
+                };
+                (word.min, word.max) = (field.min, field.max);
+            }
+        }
+        out
+    }
+
+    /// What a machine holds in the place, as one term for each word.
+    pub fn terms(&self, machine: &mut Machine) -> Result<Vec<TermId>, Denied> {
+        let Some(start) = self.mem else {
+            let (reg, w) = (self.registers()[0], 8 * self.size as u8);
+            let term = match machine.reg_term(reg) {
+                Some(t) => t,
+                None => machine.graph.constant(64, machine.cpu.reg(reg)),
+            };
+            return Ok(vec![machine.graph.extract(term, 0, w)]);
+        };
+        let mut at = start;
+        let mut out = Vec::new();
+        for w in self.words().iter().map(|word| word.width) {
+            let value = machine.mem.load(at, w / 8)?;
+            let term = machine.mem.load_term(&mut machine.graph, at, w / 8);
+            out.push(term.unwrap_or_else(|| machine.graph.constant(w, value)));
+            at += w as u64 / 8;
+        }
+        Ok(out)
+    }
+
+    /// Turn what a machine holds in the place into inputs, one for each of its
+    /// [`Place::words`].
+    pub fn symbolize(&self, machine: &mut Machine) -> Result<Vec<TermId>, InputError> {
+        let Some(mut at) = self.mem else {
+            let (regs, size) = (self.registers(), self.size as u8);
+            return Ok(vec![machine.symbolize_regs(&self.name, &regs, size)?]);
+        };
+        let mut out = Vec::new();
+        for word in self.words() {
+            let size = word.width as u64 / 8;
+            out.extend(machine.symbolize_mem(&word.name, at, size)?);
+            at += size;
+        }
+        Ok(out)
+    }
+}
+
+fn register(name: &str) -> Result<Reg, String> {
+    Reg::from_name(name)
+        .filter(|&r| r != Reg::SYSTEM_FLAGS)
+        .ok_or(format!("no register {name:?}"))
+}
+
+/// Map the loadable segments of an ELF file at their addresses.
+///
+/// The parts of a page that no segment covers read as 0. The dynamic section,
+/// if there is one, has no effect.
+pub fn load_elf(bytes: &[u8]) -> Result<Image, String> {
+    let elf = goblin::elf::Elf::parse(bytes).map_err(|e| e.to_string())?;
+    if elf.header.e_machine != goblin::elf::header::EM_X86_64 || !elf.is_64 {
+        return Err("not an x86-64 ELF file".into());
+    }
+    let mut image = Image::new();
+    for ph in &elf.program_headers {
+        if ph.p_type != goblin::elf::program_header::PT_LOAD || ph.p_memsz == 0 {
+            continue;
+        }
+        let file = usize::try_from(ph.p_offset)
+            .ok()
+            .zip(usize::try_from(ph.p_filesz).ok())
+            .and_then(|(at, len)| bytes.get(at..at.checked_add(len)?))
+            .filter(|_| ph.p_filesz <= ph.p_memsz)
+            .ok_or("a segment reaches past the end of the file")?;
+        let prot = Prot {
+            write: ph.is_write(),
+            exec: ph.is_executable(),
+        };
+        image
+            .try_map_zero(ph.p_vaddr, ph.p_memsz, prot)
+            .map_err(|e| format!("bad segment: {e}"))?;
+        image.write(ph.p_vaddr, file).expect("mapped above");
+    }
+    Ok(image)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, FixtureError> {
+    std::fs::read(path).map_err(|source| FixtureError::Io {
+        path: path.into(),
+        source,
+    })
+}
+
+fn invalid(path: &Path, what: impl Into<String>) -> FixtureError {
+    FixtureError::Invalid {
+        path: path.into(),
+        what: what.into(),
+    }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    if !text.is_ascii() || text.len() % 2 != 0 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| Some(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ELF file with one program header and four bytes of content.
+    fn elf(vaddr: u64, offset: u64, filesz: u64, memsz: u64, flags: u32) -> Vec<u8> {
+        let mut f = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        f.extend([2u16, 62].iter().flat_map(|v| v.to_le_bytes()));
+        f.extend(1u32.to_le_bytes());
+        f.extend([vaddr, 64, 0].iter().flat_map(|v| v.to_le_bytes()));
+        f.extend(0u32.to_le_bytes());
+        let counts = [64u16, 56, 1, 64, 0, 0];
+        f.extend(counts.iter().flat_map(|v| v.to_le_bytes()));
+        f.extend([1u32, flags].iter().flat_map(|v| v.to_le_bytes()));
+        let sizes = [offset, vaddr, vaddr, filesz, memsz, 0x1000];
+        f.extend(sizes.iter().flat_map(|v| v.to_le_bytes()));
+        assert_eq!(f.len(), 120);
+        f.extend([1, 2, 3, 4]);
+        f
+    }
+
+    #[test]
+    fn segments_are_mapped_with_their_protection() {
+        let image = load_elf(&elf(0x40_0ffe, 120, 4, 0x1004, 5)).unwrap();
+        assert_eq!(image.read(0x40_0ffd, 6), Some(vec![0, 1, 2, 3, 4, 0]));
+        assert_eq!(image.prot(0x40_0ffe), Some(Prot::CODE));
+        assert!(image.is_mapped(0x40_2fff) && !image.is_mapped(0x40_3000));
+        assert!(!image.is_mapped(0x3f_ffff));
+        let image = load_elf(&elf(0x40_0000, 120, 4, 4, 6)).unwrap();
+        assert_eq!(image.prot(0x40_0000), Some(Prot::DATA));
+    }
+
+    #[test]
+    fn malformed_files_are_refused() {
+        assert!(load_elf(b"MZ").is_err());
+        for bad in [
+            elf(0x40_0000, 120, 5, 5, 5),
+            elf(0x40_0000, u64::MAX, 4, 4, 5),
+            elf(0x40_0000, 120, 4, 3, 5),
+            elf(u64::MAX - 2, 120, 4, 4, 5),
+            elf((1 << 47) - 4, 120, 4, 5, 5),
+            elf(0x40_0000, 120, 4, 1 << 40, 5),
+        ] {
+            assert!(load_elf(&bad).is_err());
+        }
+        let mut other_machine = elf(0x40_0000, 120, 4, 4, 5);
+        other_machine[18] = 0xb7;
+        assert!(load_elf(&other_machine).is_err());
+    }
+
+    #[test]
+    fn hexadecimal() {
+        assert_eq!(unhex("00fFa1"), Some(vec![0, 0xff, 0xa1]));
+        assert_eq!(unhex(""), Some(vec![]));
+        for bad in ["0", "0g", "+1", "\u{e9}"] {
+            assert_eq!(unhex(bad), None, "{bad}");
+        }
+        assert_eq!(hex(&[0, 0xff, 0xa1]), "00ffa1");
+    }
+
+    fn fixture() -> Fixture {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/engine-round.toml");
+        Fixture::load(&path).unwrap()
+    }
+
+    #[test]
+    fn inputs_reach_their_places() {
+        let mut f = fixture();
+        f.cpu.set(Reg::gpr(9), 0x1111_2222_3333_4444);
+        f.set("a4", 0x8765_4321).unwrap();
+        assert_eq!(f.cpu.reg(Reg::gpr(9)), 0x1111_2222_8765_4321);
+        f.set("a5", 0xa1b2_c3d4).unwrap();
+        let at = f.input("a5").unwrap().mem.unwrap();
+        assert_eq!(f.image.read(at, 4), Some(vec![0xd4, 0xc3, 0xb2, 0xa1]));
+        assert!(f.set("a4", 1 << 32).is_err());
+        assert!(f.set("status", 1).is_err(), "an output");
+        assert!(f.set_bytes("a5", &[0; 3]).is_err());
+        let mut machine = Machine::new(std::sync::Arc::new(f.image.clone()), f.cpu.clone());
+        for (name, want) in [("a4", 0x8765_4321u32), ("a5", 0xa1b2_c3d4)] {
+            let place = f.input(name).unwrap();
+            assert_eq!(place.read(&mut machine).unwrap(), want.to_le_bytes());
+            let terms = place.symbolize(&mut machine).unwrap();
+            assert_eq!(terms.len(), 1);
+            assert_eq!(machine.graph.width(terms[0]), 32);
+        }
+    }
+
+    #[test]
+    fn places_are_checked() {
+        let image = fixture().image;
+        let place = |reg: &[&str], mem, size| Place {
+            name: "p".into(),
+            reg: reg.iter().map(|r| r.to_string()).collect(),
+            mem,
+            size,
+            fields: Vec::new(),
+        };
+        for good in [
+            place(&["rax", "r9"], None, 8),
+            place(&[], Some(0x100_0000), 0x1000),
+        ] {
+            good.check(&image).unwrap();
+        }
+        for bad in [
+            place(&[], None, 8),
+            place(&["rax"], Some(0x100_0000), 8),
+            place(&["rax"], None, 9),
+            place(&["rax"], None, 0),
+            place(&["rex"], None, 8),
+            place(&[], Some(0x100_0000), 0x1001),
+            place(&[], Some(0x100_0000), 0),
+            place(&[], Some(u64::MAX), 2),
+        ] {
+            assert!(bad.check(&image).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn words_have_names_and_limits() {
+        let image = fixture().image;
+        let place = |fields: &str| -> Place {
+            let text = format!("name = \"p\"\nmem = 0x1000000\nsize = 44\n{fields}");
+            toml::from_str(&text).unwrap()
+        };
+        let row = "[[field]]\nname = \"x\"\nat = 8\ntimes = 2\nevery = 16\nmin = 1\nmax = 9\n";
+        let one = "[[field]]\nname = \"n\"\nat = 0\n";
+        let good = place(&format!("{row}{one}"));
+        good.check(&image).unwrap();
+        let words = good.words();
+        let names: Vec<&str> = words.iter().map(|w| &*w.name).collect();
+        assert_eq!(names, ["n", "x[0]", "p[16]", "x[1]", "p[32]", "p[40]"]);
+        assert_eq!((words[3].min, words[3].max), (1, 9));
+        assert_eq!((words[2].min, words[2].max), (0, u64::MAX));
+        assert_eq!((words[5].width, words[5].max), (32, 0xffff_ffff));
+        for bad in [
+            "[[field]]\nname = \"x\"\nat = 4",
+            "[[field]]\nname = \"x\"\nat = 40",
+            "[[field]]\nname = \"x\"\nat = 0\ntimes = 0",
+            "[[field]]\nname = \"x\"\nat = 0\ntimes = 2",
+            "[[field]]\nname = \"x\"\nat = 0\ntimes = 9\nevery = 8",
+            "[[field]]\nname = \"x\"\nat = 0\nmin = 2\nmax = 1",
+            "[[field]]\nname = \"x\"\nat = 0\n[[field]]\nname = \"y\"\nat = 0",
+        ] {
+            assert!(place(bad).check(&image).is_err(), "{bad}");
+        }
+        let mut register = place(one);
+        (register.mem, register.size) = (None, 8);
+        register.reg = vec!["rax".into()];
+        assert!(register.check(&image).is_err());
+    }
+
+    #[test]
+    fn wrong_manifests_are_refused() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/engine-round.toml");
+        let good = fixture().manifest;
+        Fixture::new(good.clone(), &path).unwrap();
+        let refused = |change: fn(&mut Manifest), why: &str| {
+            let mut manifest = good.clone();
+            change(&mut manifest);
+            let error = Fixture::new(manifest, &path).err().unwrap().to_string();
+            assert!(error.contains(why), "{error}");
+        };
+        refused(|m| m.sha256 = "0".repeat(64), "SHA-256");
+        refused(|m| m.elf = "missing".into(), "missing");
+        refused(|m| m.map[0].len = 0, "bad region");
+        refused(|m| m.map[0].start = u64::MAX, "bad region");
+        refused(|m| m.map[0].len = 1 << 40, "too much memory");
+        refused(|m| m.patch[0].at = u64::MAX, "unmapped");
+        refused(|m| m.patch[0].bytes = "0".into(), "bad patch");
+        refused(|m| m.patch[0].at = 1 << 40, "unmapped");
+        refused(|m| m.input[0].reg[0] = "r99".into(), "r99");
+        refused(|m| m.registers.extend([("eax".into(), 1)]), "eax");
+        refused(|m| m.input[1].name = "a4".into(), "are called \"a4\"");
+        refused(|m| m.output[1].name = "object".into(), "are called");
+        refused(|m| m.input[0].reg.push("r9".into()), "twice");
+        fn again(m: &mut Manifest, input: usize, later: u64) {
+            let mut place = m.input[input].clone();
+            place.name = "b".into();
+            place.mem = place.mem.map(|at| at + later);
+            m.input.push(place);
+        }
+        refused(|m| again(m, 0, 0), "twice");
+        refused(|m| m.input[0].reg.push("R9".into()), "twice");
+        refused(|m| again(m, 1, 3), "overlap");
+        let mut beside = good.clone();
+        again(&mut beside, 1, 4);
+        Fixture::new(beside, &path).unwrap();
+        refused(|m| m.output[1].reg.push("rbx".into()), "two registers");
+        refused(|m| m.rflags = 1 << 18 | 2, "0x40000");
+        refused(|m| m.rflags = 1 << 16 | 1 << 8 | 0x202, "0x10100");
+        let unknown = toml::from_str::<Manifest>("name = \"x\"\nspeed = 1");
+        assert!(unknown.is_err());
+    }
+
+    /// A name means one word, or the place, and not both or two of them.
+    #[test]
+    fn a_word_does_not_have_the_name_of_a_larger_place() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/engine-round.toml");
+        let good = fixture().manifest;
+        let accepted = |size: u64, fields: &[(&str, u64)]| {
+            let mut manifest = good.clone();
+            let mut text = format!("name = \"p\"\nmem = 0x1000000\nsize = {size}\n");
+            for (name, at) in fields {
+                text += &format!("[[field]]\nname = \"{name}\"\nat = {at}\n");
+            }
+            manifest.output = Vec::new();
+            manifest.input = vec![toml::from_str(&text).unwrap()];
+            Fixture::new(manifest, &path).is_ok()
+        };
+        assert!(accepted(8, &[]) && accepted(8, &[("p", 0)]));
+        assert!(accepted(16, &[("x", 0), ("y", 8)]));
+        assert!(!accepted(16, &[("p", 0), ("p", 8)]));
+        assert!(!accepted(16, &[("p", 8)]));
+    }
+
+    /// The word of a register input is the whole input, whatever its size.
+    #[test]
+    fn a_register_input_of_any_size_is_one_word() {
+        let mut f = fixture();
+        for size in 1..=8 {
+            f.manifest.input[0].size = size;
+            let place = f.manifest.input[0].clone();
+            let mut machine = Machine::new(std::sync::Arc::new(f.image.clone()), f.cpu.clone());
+            let terms = place.symbolize(&mut machine).unwrap();
+            let words = place.words();
+            assert_eq!((words.len(), terms.len()), (1, 1), "{size} bytes");
+            assert_eq!(words[0].width, 8 * size as u8);
+            assert_eq!(machine.graph.width(terms[0]), words[0].width);
+        }
+    }
+
+    /// An input in two registers needs them to agree in the bytes it covers.
+    #[test]
+    fn registers_of_one_input_hold_the_same_value() {
+        let mut f = fixture();
+        let mut place = f.input("a4").unwrap().clone();
+        place.reg = vec!["rax".into(), "rbx".into()];
+        place.size = 2;
+        f.cpu.set(Reg::RAX, 0x1_1234);
+        f.cpu.set(Reg::RBX, 0x2_1234);
+        let mut machine = Machine::new(std::sync::Arc::new(f.image.clone()), f.cpu.clone());
+        assert_eq!(place.symbolize(&mut machine).unwrap().len(), 1);
+        place.size = 3;
+        let error = place.symbolize(&mut machine).unwrap_err().to_string();
+        assert!(error.contains("rax") && error.contains("rbx"), "{error}");
+    }
+}

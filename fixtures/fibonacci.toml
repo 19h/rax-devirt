@@ -1,0 +1,39 @@
+name = "fibonacci"
+about = """
+The marked region of a VMProtect Ultra build. Setup from devirt.md, "Capture
+the region": the compiler keeps the argument in three registers, and the
+result is in rbx before the caller copies it."""
+elf = "../../experiment/ultra"
+sha256 = "2f17e15e2833b8e8631f32d219e9e3a0ae6a0e531556f60dd2733d3c2bc2acc4"
+start = 0x400738
+stop = 0x400765
+rflags = 0x2
+
+[registers]
+rsp = 0xf00000
+rdi = 0x4008fd
+
+[[map]]
+start = 0
+len = 0x1000
+why = "the marker VMProtectBegin is a stub that adds al to the byte at rax, which holds n"
+
+[[map]]
+start = 0xef0000
+len = 0x11000
+why = "stack"
+
+[[patch]]
+at = 0x4006c0
+bytes = "c3"
+why = "the marker VMProtectEnd returns at once"
+
+[[input]]
+name = "n"
+reg = ["rax", "rbx", "rbp"]
+size = 8
+
+[[output]]
+name = "result"
+reg = ["rbx"]
+size = 8

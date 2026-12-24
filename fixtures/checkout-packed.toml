@@ -1,0 +1,61 @@
+name = "checkout-packed"
+about = """
+The same region from the packed build, as captured by an earlier run of RAX's
+Linux mode after the loader had finished. Setup from fulfillment/payload."""
+elf = "../../fulfillment/payload/checkout.snapshot.elf"
+sha256 = "be44fc7310f777b462d7cae9a05e869a67c3b3f158b4bd445f93ea5e30ba874e"
+start = 0x400957
+stop = 0x400ada
+rflags = 0x2
+
+[registers]
+rsp = 0xf00000
+rdi = 0x400d9c
+
+[[map]]
+start = 0
+len = 0x1000
+why = "the marker VMProtectBegin is a stub that adds al to the byte at rax, which is 0"
+
+[[map]]
+start = 0xef0000
+len = 0x11000
+why = "stack"
+
+[[patch]]
+at = 0x400840
+bytes = "c3"
+why = "the marker VMProtectEnd returns at once"
+
+# Names and limits are those of the program around the region, which refuses
+# every other order (fulfillment/main.cpp).
+[[input]]
+name = "order"
+mem = 0x4022c0
+size = 520
+field = [
+    { name = "count", at = 0, max = 12 },
+    { name = "member", at = 8, max = 1 },
+    { name = "express", at = 16, max = 1 },
+    { name = "remote", at = 24, max = 1 },
+    { name = "credit", at = 32, max = 1_000_000_000 },
+    { name = "price", at = 40, times = 12, every = 40, min = 1, max = 1_000_000 },
+    { name = "requested", at = 48, times = 12, every = 40, min = 1, max = 1000 },
+    { name = "stock", at = 56, times = 12, every = 40, max = 1_000_000 },
+    { name = "grams", at = 64, times = 12, every = 40, min = 1, max = 100_000 },
+    { name = "eligible", at = 72, times = 12, every = 40, max = 1 },
+]
+
+[[output]]
+name = "quote"
+mem = 0x402280
+size = 56
+field = [
+    { name = "subtotal", at = 0 },
+    { name = "savings", at = 8 },
+    { name = "weight", at = 16 },
+    { name = "backordered", at = 24 },
+    { name = "freight", at = 32 },
+    { name = "applied", at = 40 },
+    { name = "due", at = 48 },
+]

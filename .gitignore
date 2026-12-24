@@ -1,0 +1,134 @@
+# devirt crate. Patterns are relative to this directory.
+#
+# Tracked on purpose, do not add rules that hide them:
+#   Cargo.lock           the crate builds a binary and pins z3 and sha2
+#   .cargo/config.toml   sets the target-cpu baseline that RAX expects
+#   fixtures/*.toml      fixture manifests
+#   fixtures/*.elf       guest images whose sha256 a manifest pins
+
+# --- Cargo and rustc -------------------------------------------------------
+target/
+# A second target directory, as in CARGO_TARGET_DIR=target-foo
+/target-*/
+**/*.rs.bk
+# rustc internal compiler error reports
+rustc-ice-*.txt
+# cargo package / cargo vendor output
+/package/
+/vendor/
+# Local overrides of the tracked Cargo configuration
+/.cargo/config.local.toml
+/.cargo/credentials
+/.cargo/credentials.toml
+
+# --- Guest images, captures and memory dumps --------------------------------
+# `devirt capture --out` writes an ELF and a manifest wherever it is told.
+# Only the images under fixtures/ belong to the record.
+*.elf
+!/fixtures/*.elf
+*.bin
+*.dmp
+*.dump
+*.img
+*.raw
+# Core dumps land where the process ran. Anchored, so src/core/ stays visible.
+/core
+/core.[0-9]*
+vgcore.*
+
+# --- Traces and logs --------------------------------------------------------
+# Raw traces stay out of the record (see ../agents.md).
+*.trace
+*.trace.gz
+*.trace.zst
+*.log
+.z3-trace
+
+# --- Profiling and coverage -------------------------------------------------
+perf.data
+perf.data.*
+flamegraph.svg
+*.folded
+callgrind.out.*
+cachegrind.out.*
+massif.out.*
+heaptrack.*
+dhat-heap.json
+*.profraw
+*.profdata
+*.gcda
+*.gcno
+lcov.info
+tarpaulin-report.*
+cobertura.xml
+/coverage/
+/criterion/
+
+# --- Disassembler and debugger state ----------------------------------------
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.bndb
+*.gzf
+*.rep/
+.gdb_history
+.lldb_history
+
+# --- Scratch ----------------------------------------------------------------
+/scratch/
+/tmp/
+/out/
+*.tmp
+*.bak
+*.orig
+*.rej
+*.patch.orig
+
+# --- Python helpers ---------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# --- Secrets and local environment ------------------------------------------
+.env
+.env.*
+!.env.example
+.envrc
+.direnv/
+*.pem
+*.key
+
+# --- Editors and tools ------------------------------------------------------
+.idea/
+*.iml
+.vscode/
+.zed/
+.helix/
+.fleet/
+*.code-workspace
+*.sublime-project
+*.sublime-workspace
+*.swp
+*.swo
+*~
+\#*\#
+.\#*
+.claude/settings.local.json
+.claude/worktrees/
+
+# --- Operating system -------------------------------------------------------
+.DS_Store
+._*
+Thumbs.db
+desktop.ini
+.directory
+.Trash-*/
+.nfs*

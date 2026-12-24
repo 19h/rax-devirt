@@ -1,0 +1,85 @@
+name = "checkout-capture"
+about = """
+The packed program itself, fulfillment/checkout.protected, stopped by
+`devirt capture` where the marked region begins. RAX's Linux mode ran it from
+its first instruction with fulfillment/mixed.txt as standard input. The file
+holds all memory of the process with the libraries of the computer it was made
+on. Nothing is added or patched, and the marker VMProtectEnd runs as it is."""
+elf = "checkout-capture.elf"
+sha256 = "c3194ac1c4a0170ef0131b2e6537b15be94cc2f660a113d170f7e3cfbdad6681"
+start = 0x400957
+stop = 0x400ada
+rflags = 0x202
+
+[registers]
+rax = 0x95
+rcx = 0x7ffff7f82240
+rdx = 0x10
+rbx = 0x402388
+rsp = 0x7fffffffecd0
+rdi = 0x400d9c
+r9 = 0xffffffff
+r12 = 0x4
+r13 = 0x1
+r14 = 0x7ffff7ffd000
+r15 = 0x401dd0
+fs_base = 0x7ffff792f780
+"xmm0.0" = 0x400040004000400
+"xmm0.1" = 0x400040004000400
+"xmm1.0" = 0x100
+"xmm1.1" = 0x3e8
+"xmm2.0" = 0x100
+"xmm2.1" = 0x101
+"xmm3.0" = 0xff00ff00ff00ff
+"xmm3.1" = 0xff00ff00ff00ff
+"xmm4.0" = 0x7ffff7f7b8d8
+"xmm5.0" = 0x7ffff7f7af70
+"xmm5.1" = 0x7ffff7f7af98
+"xmm6.0" = 0x7ffff7f7af70
+"xmm6.1" = 0x7ffff7f7af98
+"xmm7.0" = 0x7ffff7f7af70
+"xmm7.1" = 0x7ffff7f7af98
+"xmm8.0" = 0x8
+"xmm8.1" = 0x8
+"xmm9.0" = 0x6
+"xmm9.1" = 0x6
+"xmm10.0" = 0x4
+"xmm10.1" = 0x4
+"xmm11.0" = 0x2
+"xmm11.1" = 0x2
+"xmm12.0" = 0xff00fd00fb00f9
+"xmm13.0" = 0xfe00fa
+"xmm13.1" = 0xff00fb
+
+# Names and limits are those of the program around the region, which refuses
+# every other order (fulfillment/main.cpp).
+[[input]]
+name = "order"
+mem = 0x4022c0
+size = 520
+field = [
+    { name = "count", at = 0, max = 12 },
+    { name = "member", at = 8, max = 1 },
+    { name = "express", at = 16, max = 1 },
+    { name = "remote", at = 24, max = 1 },
+    { name = "credit", at = 32, max = 1_000_000_000 },
+    { name = "price", at = 40, times = 12, every = 40, min = 1, max = 1_000_000 },
+    { name = "requested", at = 48, times = 12, every = 40, min = 1, max = 1000 },
+    { name = "stock", at = 56, times = 12, every = 40, max = 1_000_000 },
+    { name = "grams", at = 64, times = 12, every = 40, min = 1, max = 100_000 },
+    { name = "eligible", at = 72, times = 12, every = 40, max = 1 },
+]
+
+[[output]]
+name = "quote"
+mem = 0x402280
+size = 56
+field = [
+    { name = "subtotal", at = 0 },
+    { name = "savings", at = 8 },
+    { name = "weight", at = 16 },
+    { name = "backordered", at = 24 },
+    { name = "freight", at = 32 },
+    { name = "applied", at = 40 },
+    { name = "due", at = 48 },
+]
