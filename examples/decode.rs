@@ -27,6 +27,13 @@
 //!   plain number that the round reads again, replaced by other words. The
 //!   words gathered after it are fitted as functions of the new word on half
 //!   of the samples and counted on the other half.
+//! - `live [--checks N]`: track actual gather returns into caller decisions
+//!   and outputs. Fit input words at loaders and stores on nine runs and
+//!   check them on N others. Zero skips the additional runs.
+//! - `masks`: learn both operand readers and test equality and carry models
+//!   on the recorded comparisons and fresh isolated pairs.
+//! - `routing`: replay selector boundary cases until the first change in
+//!   caller PC or the reference path's final selector equality.
 //!
 //! `noise` and `flow` run the recorded calls again in the recorded order. They
 //! follow numbers from one primitive to the next and nothing else: a word
@@ -37,10 +44,8 @@
 
 use clap::Parser;
 use devirt::cpu::Cpu;
-use devirt::exec::Executor;
+use devirt::exec::{Access, Executor};
 use devirt::fixture::Fixture;
-use devirt::lockstep::Lockstep;
-use devirt::machine::Machine;
 use devirt::mem::Prot;
 use devirt::micro::Reg;
 use serde_json::{Value, json};
@@ -50,17 +55,43 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
+#[path = "decode/live.rs"]
+mod live;
+
+#[path = "decode/masks.rs"]
+mod masks;
+
+#[path = "decode/reader.rs"]
+mod reader;
+
+#[path = "decode/recording.rs"]
+mod recording;
+
+#[path = "decode/rounds.rs"]
+mod rounds;
+
+#[path = "decode/routing.rs"]
+mod routing;
+
+#[cfg(test)]
+#[path = "decode/checks.rs"]
+mod checks;
+
+use recording::{Call, GatherMode, Recording};
+
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 /// Writes a word as a number: bit k becomes digit k + 8.
 const SPREAD: u64 = 0x1_4004_fcc4;
+/// Combines the spread input and a site-specific constant in the loader.
+const ENCODE: u64 = 0x1_4004_f65c;
 /// The table walk: a in rcx, b in rdx, the result in r8, the block in r9.
 const WALK: u64 = 0x1_4004_f974;
 /// The same with other tables, before the gathering primitive.
 const DECODE: u64 = 0x1_4004_f7e8;
 /// Reads the low bits of digits 8 to 39 into eax.
 const GATHER: u64 = 0x1_4004_f488;
-const LEAVES: [u64; 6] = [SPREAD, WALK, DECODE, GATHER, 0x1_4004_f65c, 0x1_4004_fb00];
+const LEAVES: [u64; 6] = [SPREAD, WALK, DECODE, GATHER, ENCODE, 0x1_4004_fb00];
 
 /// A page for the driver, where the fixture maps nothing, and two operands, the
 /// result and the stack of the driver, in the fixture's stack.
@@ -87,9 +118,22 @@ fn hex(n: Number) -> String {
     format!("{n:024x}")
 }
 
-/// Inspect recorded primitive calls in one isolated RAX replay. Writes JSON.
+/// Inspect the engine round and its primitive calls in isolated RAX replays. Writes JSON.
 #[derive(Parser)]
 enum Experiment {
+    /// Replay the guest to the first changed caller PC around each selector pivot.
+    Routing,
+
+    /// Test equality and carry models for adjacent walk and decoding blocks.
+    Masks,
+
+    /// Follow gathered words into guest decisions and observe real round executions.
+    Live {
+        /// Fresh pairs after calibration. Zero only traces the reference caller.
+        #[arg(long, default_value_t = 8)]
+        checks: usize,
+    },
+
     /// Check the driver against the recorded calls.
     Pool,
     /// Compare decoders across numbers used by the walks.
@@ -163,97 +207,62 @@ fn split_count(s: &str) -> std::result::Result<usize, String> {
 
 fn main() -> Result<()> {
     let experiment = Experiment::parse();
+    let fixture = reference_round()?;
+    let started = Instant::now();
+    let mut report = experiment.run(&fixture)?;
+
+    report["seconds"] = json!(started.elapsed().as_secs_f64());
+
+    write_report(&report)
+}
+
+fn reference_round() -> Result<Fixture> {
     let mut fixture = Fixture::load(Path::new("fixtures/engine-round.toml"))?;
+
     for (name, value) in PAIR0 {
         fixture.set(name, value)?;
     }
-    let started = Instant::now();
-    let calls = record(&fixture)?;
-    let mut out = match experiment {
-        Experiment::Pool => pool(&fixture, &calls)?,
-        Experiment::Decoders { numbers, decoders } => {
-            compare_decoders(&fixture, &calls, numbers, decoders)?
-        }
-        Experiment::Chains { flips } => chains(&fixture, &calls, flips)?,
-        Experiment::Steps { numbers } => steps(&fixture, &calls, numbers)?,
-        Experiment::Log => log(&calls),
-        Experiment::Noise { samples, span } => noise(&fixture, &calls, samples, span)?,
-        Experiment::Flow(options) => flow(&fixture, &calls, options)?,
-        Experiment::Walks { blocks, fresh } => walks(&fixture, &calls, blocks, fresh)?,
-    };
-    out["seconds"] = json!(started.elapsed().as_secs_f64());
+
+    Ok(fixture)
+}
+
+fn write_report(report: &Value) -> Result<()> {
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
-    if let Err(e) = writeln!(stdout, "{out}").and_then(|()| stdout.flush())
-        && e.kind() != std::io::ErrorKind::BrokenPipe
-    {
-        return Err(e.into());
+    let result = writeln!(stdout, "{report}").and_then(|()| stdout.flush());
+
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error.into()),
     }
-    Ok(())
 }
 
-/// One call of a leaf primitive in the round.
-#[derive(Clone, Debug)]
-struct Call {
-    f: u64,
-    /// rcx, rdx, r8 and r9 at the entry.
-    regs: [u64; 4],
-    /// The 12 bytes at rcx and at rdx at the entry, or 0.
-    a: Number,
-    b: Number,
-    /// The 12 bytes at r8 after the return, at rcx for the spreading primitive.
-    out: Number,
-    rax: u64,
-}
+impl Experiment {
+    fn run(self, fixture: &Fixture) -> Result<Value> {
+        let mode = match self {
+            Self::Live { .. } | Self::Routing => GatherMode::Symbolic,
+            _ => GatherMode::Concrete,
+        };
 
-fn read(m: &mut Machine, at: u64) -> Number {
-    let mut n = 0;
-    for i in 0..3 {
-        let dword = m.mem.load(at.wrapping_add(4 * i), 4).unwrap_or(0);
-        n |= (dword as Number) << (32 * i);
-    }
-    n
-}
+        let recording = Recording::capture(fixture, mode)?;
+        let calls = &recording.calls;
 
-/// Run the round beside RAX and keep every call of the six leaf primitives.
-fn record(fixture: &Fixture) -> Result<Vec<Call>> {
-    let mut lockstep = Lockstep::of(fixture)?;
-    let mut calls: Vec<Call> = Vec::new();
-    // The return address of the open call, and the stack pointer after it.
-    let mut open: Option<(u64, u64)> = None;
-    let stop = fixture.manifest.stop;
-    let reached = lockstep.run_with(100_000_000, |m| {
-        let pc = m.cpu.pc;
-        if let Some((back, rsp)) = open
-            && pc == back
-            && m.cpu.reg(Reg::RSP) == rsp
-        {
-            let call = calls.last_mut().unwrap();
-            let at = call.regs[if call.f == SPREAD { 0 } else { 2 }];
-            call.out = read(m, at);
-            call.rax = m.cpu.reg(Reg::RAX);
-            open = None;
+        match self {
+            Self::Routing => routing::report(fixture, recording),
+            Self::Masks => masks::report(fixture, calls),
+            Self::Live { checks } => live::report(fixture, recording, checks),
+            Self::Pool => pool(fixture, calls),
+            Self::Decoders { numbers, decoders } => {
+                compare_decoders(fixture, calls, numbers, decoders)
+            }
+            Self::Chains { flips } => chains(fixture, calls, flips),
+            Self::Steps { numbers } => steps(fixture, calls, numbers),
+            Self::Log => Ok(log(calls)),
+            Self::Noise { samples, span } => noise(fixture, calls, samples, span),
+            Self::Flow(options) => flow(fixture, calls, options),
+            Self::Walks { blocks, fresh } => walks(fixture, calls, blocks, fresh),
         }
-        if LEAVES.contains(&pc) {
-            let regs = [Reg::RCX, Reg::RDX, Reg::gpr(8), Reg::gpr(9)].map(|r| m.cpu.reg(r));
-            let rsp = m.cpu.reg(Reg::RSP);
-            let back = m.mem.load(rsp, 8).unwrap_or(0);
-            let (a, b) = (read(m, regs[0]), read(m, regs[1]));
-            calls.push(Call {
-                f: pc,
-                regs,
-                a,
-                b,
-                out: 0,
-                rax: 0,
-            });
-            open = Some((back, rsp + 8));
-        }
-        pc == stop
-    })?;
-    if !reached || open.is_some() {
-        return Err("the round did not end".into());
     }
-    Ok(calls)
 }
 
 /// The driver: a walk-like primitive in r12 on the numbers at A and B under
@@ -302,58 +311,96 @@ impl Rax {
     /// `f` on a and b under block t: the number it writes, and the word that
     /// the gathering primitive reads from that.
     fn call(&mut self, f: u64, t: u64, a: Number, b: Number) -> Result<(Number, u32)> {
+        self.call_with(f, t, a, b, |_| {})
+    }
+
+    fn call_with(
+        &mut self,
+        function: u64,
+        block: u64,
+        a: Number,
+        b: Number,
+        mut observe: impl FnMut(&[Access]),
+    ) -> Result<(Number, u32)> {
         self.exec.write(A, &to_bytes(a))?;
         self.exec.write(B, &to_bytes(b))?;
+
         let mut cpu = self.cpu.clone();
-        cpu.set(Reg::RBX, t);
-        cpu.set(Reg::gpr(12), f);
+        cpu.set(Reg::RBX, block);
+        cpu.set(Reg::gpr(12), function);
         self.exec.set_state(&cpu);
+
         let mut session = self.exec.start();
         let mut steps = 0;
+
         while session.pc() != self.stop {
-            session.step()?;
+            let accesses = session.step()?;
+            observe(accesses);
+
             steps += 1;
+
             if steps > 100_000 {
                 return Err("the driver does not end".into());
             }
         }
+
         let word = session.state().reg(Reg::RAX) as u32;
         drop(session);
+
         let mut bytes = [0; 16];
         self.exec.read(OUT, &mut bytes[..12])?;
+
         Ok((Number::from_le_bytes(bytes), word))
     }
 }
 
-/// `one` for every item, in several threads, each with its own RAX.
+/// Reuse one isolated driver per worker for batches of primitive calls.
 fn in_rax<T: Sync, R: Send>(
     fixture: &Fixture,
     items: &[T],
     one: impl Fn(&mut Rax, &T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
+    parallel(items, || Rax::new(fixture), one)
+}
+
+/// Whole guest runs need no driver. Both forms preserve input order, so
+/// calibration and held-out jobs cannot exchange places as workers finish.
+fn parallel<T: Sync, State, R: Send>(
+    items: &[T],
+    setup: impl Fn() -> Result<State> + Sync,
+    one: impl Fn(&mut State, &T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
     let chunk = items.len().div_ceil(THREADS).max(1);
-    let one = &one;
-    let parts: Vec<std::result::Result<Vec<R>, String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| {
-                s.spawn(move || -> std::result::Result<Vec<R>, String> {
-                    let mut rax = Rax::new(fixture).map_err(|e| e.to_string())?;
-                    let mut all = Vec::new();
-                    for x in part {
-                        all.push(one(&mut rax, x).map_err(|e| e.to_string())?);
-                    }
-                    Ok(all)
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-    let mut out = Vec::new();
-    for part in parts {
-        out.extend(part?);
-    }
-    Ok(out)
+    let work = |batch: &[T]| -> std::result::Result<Vec<R>, String> {
+        let mut state = setup().map_err(|error| error.to_string())?;
+        let mut results = Vec::with_capacity(batch.len());
+
+        for item in batch {
+            let result = one(&mut state, item).map_err(|error| error.to_string())?;
+
+            results.push(result);
+        }
+
+        Ok(results)
+    };
+
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+
+        for batch in items.chunks(chunk) {
+            workers.push(scope.spawn(move || work(batch)));
+        }
+
+        let mut results = Vec::with_capacity(items.len());
+
+        for worker in workers {
+            let batch = worker.join().map_err(|_| "replay worker panicked")??;
+
+            results.extend(batch);
+        }
+
+        Ok(results)
+    })
 }
 
 /// A decoder of the round: its block and its second number.

@@ -144,6 +144,41 @@ Use the same [target configuration](.cargo/config.toml) in the client
 workspace. For other languages the compact CLI protocol requires only a
 subprocess and a JSON parser. Prefer explicit manifest paths in automation.
 
+## Inspect an engine round
+
+The [decode example](examples/decode.rs) uses the [engine fixture](fixtures/engine-round.toml)
+in the full workspace. Each command writes one JSON report. Call indices
+start at zero. A name such as `g450` refers to the low 32 bits of RAX
+on return from primitive call 450.
+
+```sh
+cargo build --locked --profile fast --example decode
+target/fast/examples/decode live --checks 0
+target/fast/examples/decode masks
+target/fast/examples/decode routing
+target/fast/examples/decode live --checks 8
+```
+
+| Report | What to inspect |
+|---|---|
+| `live --checks 0` | `returns` groups gathers by caller PC. Search `uses[].sources` for one name to find the branch and address expressions. `outputs` shows the expressions that reach the fixture results. |
+| `masks` | For each pair of blocks, inspect `validation` for equality or `carry` for addition. The recorded failures are call indices. The fresh failures count isolated operand pairs. |
+| `routing` | `tests` gives the inferred pivot and branch for each comparison. `trials` compares the predicted and observed first change of caller PC. A trial ends at that change or just after the last reference equality. |
+| `live --checks N` with positive N | `checks.models` identifies input sites and table cells. Each reader uses the stated block and operand side with zero on the opposite side. Compare `wrong`, `stores`, `new_sites` and the per-run `same_*` fields. |
+
+For example, to see just the writes that assemble the inputs, use
+`target/fast/examples/decode live --checks 8 | jq '.checks.models[] | select(.stores | length > 1)'`.
+The first nine runs include the reference and eight calibration pairs.
+The next eight check the frozen formulas. A model predicts
+`((input + add) mod 2^32) XOR xor`. Store masks predict
+`(input AND input_mask) XOR xor`. Each store version combines all partial
+writes to that cell between two primitive calls.
+
+These are measurements in one isolated guest. The selected readers
+provide a consistent way to interpret the bytes. Other offsets may work.
+See the [findings](../findings.md#f66) for the observation boundaries and
+the distinction between the selector path and the full dispatch table.
+
 ## Verification
 
 ```sh
