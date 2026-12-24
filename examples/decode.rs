@@ -35,6 +35,7 @@
 //!
 //! `cargo run --profile fast --example decode -- flow --skip 4 --sites 1`
 
+use clap::Parser;
 use devirt::cpu::Cpu;
 use devirt::exec::Executor;
 use devirt::fixture::Fixture;
@@ -45,6 +46,7 @@ use devirt::micro::Reg;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
@@ -85,47 +87,107 @@ fn hex(n: Number) -> String {
     format!("{n:024x}")
 }
 
+/// Inspect recorded primitive calls in one isolated RAX replay. Writes JSON.
+#[derive(Parser)]
+enum Experiment {
+    /// Check the driver against the recorded calls.
+    Pool,
+    /// Compare decoders across numbers used by the walks.
+    Decoders {
+        #[arg(long, default_value_t = 1000, value_parser = positive)]
+        numbers: usize,
+        #[arg(long, default_value_t = 12, value_parser = positive)]
+        decoders: usize,
+    },
+    /// Compare walk and decoder chains, then vary individual digits.
+    Chains {
+        #[arg(long, default_value_t = 64)]
+        flips: usize,
+    },
+    /// Trace digit dependencies through the first chain.
+    Steps {
+        #[arg(long, default_value_t = 16, value_parser = positive)]
+        numbers: usize,
+    },
+    /// Print all recorded calls, operands and results.
+    Log,
+    /// Replace each operand and count changes in the observation window.
+    Noise {
+        #[arg(long, default_value_t = 6, value_parser = positive)]
+        samples: usize,
+        #[arg(long, default_value_t = 150, value_parser = positive)]
+        span: usize,
+    },
+    /// Fit words on the first half of each sample and check the rest.
+    Flow(FlowOptions),
+    /// Compare decoded operands and results for frequent walk blocks.
+    Walks {
+        #[arg(long, default_value_t = 6, value_parser = positive)]
+        blocks: usize,
+        #[arg(long, default_value_t = 400)]
+        fresh: usize,
+    },
+}
+
+#[derive(clap::Args)]
+struct FlowOptions {
+    /// Skip this many eligible sites in recorded order.
+    #[arg(long, default_value_t = 0)]
+    skip: usize,
+    /// Maximum number of sites to test.
+    #[arg(long, default_value_t = 12, value_parser = positive)]
+    sites: usize,
+    /// Total per site, including the original word as the first fit sample.
+    #[arg(long, default_value_t = 48, value_parser = split_count)]
+    samples: usize,
+    /// Observation window in recorded calls, with the end excluded.
+    #[arg(long, default_value_t = 40, value_parser = positive)]
+    span: usize,
+    /// Zero for random words, one for bit flips, single bits and small words.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=1))]
+    pattern: u8,
+}
+
+fn positive(s: &str) -> std::result::Result<usize, String> {
+    s.parse::<std::num::NonZeroUsize>()
+        .map(|n| n.get())
+        .map_err(|_| "expected a positive integer".into())
+}
+
+fn split_count(s: &str) -> std::result::Result<usize, String> {
+    match positive(s)? {
+        1 => Err("need at least two samples for a fit and a check".into()),
+        n => Ok(n),
+    }
+}
+
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let experiment = Experiment::parse();
     let mut fixture = Fixture::load(Path::new("fixtures/engine-round.toml"))?;
     for (name, value) in PAIR0 {
         fixture.set(name, value)?;
     }
-    let option = |name: &str, default: usize| -> Result<usize> {
-        match args.iter().position(|a| a == name) {
-            Some(i) => Ok(args.get(i + 1).ok_or(format!("{name} N"))?.parse()?),
-            None => Ok(default),
-        }
-    };
     let started = Instant::now();
     let calls = record(&fixture)?;
-    let mut out = match args.first().map(|s| s.as_str()) {
-        Some("pool") => pool(&fixture, &calls)?,
-        Some("decoders") => {
-            let (numbers, decoders) = (option("--numbers", 1000)?, option("--decoders", 12)?);
+    let mut out = match experiment {
+        Experiment::Pool => pool(&fixture, &calls)?,
+        Experiment::Decoders { numbers, decoders } => {
             compare_decoders(&fixture, &calls, numbers, decoders)?
         }
-        Some("chains") => chains(&fixture, &calls, option("--flips", 64)?)?,
-        Some("steps") => steps(&fixture, &calls, option("--numbers", 16)?)?,
-        Some("log") => log(&calls),
-        Some("noise") => {
-            let (samples, span) = (option("--samples", 6)?, option("--span", 150)?);
-            noise(&fixture, &calls, samples, span)?
-        }
-        Some("flow") => {
-            let (sites, samples) = (option("--sites", 12)?, option("--samples", 48)?);
-            let (skip, span) = (option("--skip", 0)?, option("--span", 40)?);
-            let pattern = option("--pattern", 0)?;
-            flow(&fixture, &calls, [skip, sites, samples, span, pattern])?
-        }
-        Some("walks") => {
-            let (blocks, fresh) = (option("--blocks", 6)?, option("--fresh", 400)?);
-            walks(&fixture, &calls, blocks, fresh)?
-        }
-        _ => return Err("usage: decode pool|decoders|chains|steps|log|noise|flow|walks".into()),
+        Experiment::Chains { flips } => chains(&fixture, &calls, flips)?,
+        Experiment::Steps { numbers } => steps(&fixture, &calls, numbers)?,
+        Experiment::Log => log(&calls),
+        Experiment::Noise { samples, span } => noise(&fixture, &calls, samples, span)?,
+        Experiment::Flow(options) => flow(&fixture, &calls, options)?,
+        Experiment::Walks { blocks, fresh } => walks(&fixture, &calls, blocks, fresh)?,
     };
     out["seconds"] = json!(started.elapsed().as_secs_f64());
-    println!("{out}");
+    let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+    if let Err(e) = writeln!(stdout, "{out}").and_then(|()| stdout.flush())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        return Err(e.into());
+    }
     Ok(())
 }
 
@@ -707,8 +769,14 @@ impl Flow<'_> {
 /// Plain numbers that the round uses again as operands: each replaced by
 /// other words, and the gathered words after it fitted as functions of the
 /// new word. Then the digits outside the word replaced: do they matter?
-fn flow(fixture: &Fixture, calls: &[Call], options: [usize; 5]) -> Result<Value> {
-    let [skip, sites, samples, span, pattern] = options;
+fn flow(fixture: &Fixture, calls: &[Call], options: FlowOptions) -> Result<Value> {
+    let FlowOptions {
+        skip,
+        sites,
+        samples,
+        span,
+        pattern,
+    } = options;
     let flow = Flow::of(calls);
     // The model of the gathering, and the driver on the two other primitives.
     let gathers = calls.iter().filter(|c| c.f == GATHER);
@@ -760,7 +828,7 @@ fn flow(fixture: &Fixture, calls: &[Call], options: [usize; 5]) -> Result<Value>
         }
     }
     let ran = in_rax(fixture, &jobs, |rax, &(i, _, with)| {
-        flow.run(rax, i, with, i + span)
+        flow.run(rax, i, with, i.saturating_add(span))
     })?;
     let per = samples + samples / 2;
     let mut rows = Vec::new();
@@ -821,6 +889,8 @@ fn flow(fixture: &Fixture, calls: &[Call], options: [usize; 5]) -> Result<Value>
     }
     Ok(json!({
         "gather_model_wrong": gather_wrong, "driver_wrong": other_wrong,
+        "fit_samples": samples / 2, "fit_includes_original": true,
+        "check_samples": samples - samples / 2,
         "plain_numbers_read_again": users.len(), "samples": samples, "span": span, "sites": rows,
     }))
 }
@@ -848,7 +918,7 @@ fn noise(fixture: &Fixture, calls: &[Call], samples: usize, span: usize) -> Resu
         }
     }
     let ran = in_rax(fixture, &jobs, |rax, &(i, operand, with)| {
-        let words = flow.run_operand(rax, i, (operand, with), i + span)?;
+        let words = flow.run_operand(rax, i, (operand, with), i.saturating_add(span))?;
         let same = |&&(j, w): &&(usize, u32)| w as u64 == calls[j].rax & 0xffff_ffff;
         Ok((words.len(), words.len() - words.iter().filter(same).count()))
     })?;
@@ -1202,5 +1272,24 @@ impl Rng {
 
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_sample_sizes_and_mistyped_options_are_refused_before_replay() {
+        for args in [
+            ["flow", "--samples", "0"],
+            ["flow", "--samples", "1"],
+            ["flow", "--sample", "4"],
+            ["decoders", "--numbers", "0"],
+            ["noise", "--samples", "0"],
+        ] {
+            assert!(Experiment::try_parse_from(["decode"].into_iter().chain(args)).is_err());
+        }
+        assert!(Experiment::try_parse_from(["decode", "flow", "--samples", "2"]).is_ok());
     }
 }

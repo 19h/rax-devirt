@@ -14,7 +14,7 @@
 //! time it has used, or sets a timeout. Those are the host's and differ each
 //! time.
 //!
-//! [`Trap`] stops a thread with debug register 0 of the processor that RAX
+//! `Trap` stops a thread with debug register 0 of the processor that RAX
 //! emulates, and takes back the SIGTRAP that follows. So a thread arrives when
 //! the instruction at the address would be next: its last system call has
 //! returned, no signal is left to deliver, and the page can be executed. The

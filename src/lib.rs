@@ -4,7 +4,27 @@
 //! SMIR into a small closed instruction set, runs that beside RAX to check it,
 //! builds expressions from it and proves statements about them with z3.
 //!
+//! Start with [`Fixture`] and [`replay()`] for a checked run. Use
+//! [`lockstep::Lockstep`] for per-instruction access, [`model::recover`] for
+//! a model of a loop, or [`formula::Formula`] to check a path on other inputs.
+//!
+//! ```
+//! use devirt::{Fixture, ReplayOptions, replay};
+//! use std::path::Path;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let mut fixture = Fixture::load(Path::new("fixtures/checkout-capture.toml"))?;
+//! fixture.set_word("credit", 0)?;
+//! let result = replay(&fixture, &ReplayOptions::default())?;
+//! println!("Amount due: {}", result.words["due"]);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! `DESIGN.md` states the contracts between the modules.
+
+pub use fixture::Fixture;
+pub use replay::{ReplayError, ReplayOptions, ReplayReport, replay};
 
 pub mod capture;
 pub mod cpu;
@@ -22,6 +42,7 @@ pub mod machine;
 pub mod mem;
 pub mod micro;
 pub mod model;
+pub mod replay;
 pub mod rules;
 pub mod segment;
 pub mod show;

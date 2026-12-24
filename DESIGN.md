@@ -36,6 +36,8 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `machine` | Executes a `Micro` on numbers and terms at once and records what the path depends on. |
 | `lockstep` | Runs a machine beside RAX. After every instruction all registers, flags and accesses must be the same. |
 | `fixture` | A program to run, from a TOML file and an ELF file with a known hash. |
+| [`replay`](src/replay.rs) | Checked replay of a prepared fixture with owned results and typed errors. |
+| [`cli`](src/cli/mod.rs) | Argument parsing, fixture lookup, reports and terminal or HTML output for the binary. |
 | `segment` | The effect of a stretch of a program from a state in which some places are variables. |
 | `loops`, `model`, `summary` | Finds the loop of a trace, describes the program by paths from the start and from the head of the loop, and finds closed forms. |
 | `explore` | One run with all inputs as variables, the other side of each of its decisions, and rules that hold on both sides of one. |
@@ -48,6 +50,21 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `capture` | Runs a whole Linux program in RAX up to an address and writes its memory and registers as a fixture. |
 
 ## Contracts
+
+**Interfaces.** The [quick start](README.md) and [two-run example](examples/replay.rs)
+use the same `replay` entry point as the CLI. A successful report includes the
+final memory comparison and term audit. A limit hit returns a typed error
+with the current and stop addresses. No partial result is returned.
+`Fixture::set_word` follows the manifest's word names and widths.
+`Fixture::try_set_values` checks the entire vector before applying its values.
+
+**Adding a command.** The library owns execution. [Arguments](src/cli/args.rs)
+and [fixture lookup](src/cli/catalog.rs) are separate from the [report
+builders](src/cli/commands.rs). Add the command's tables in
+[`view`](src/cli/view.rs) once for both human formats. Keep guest text and
+HTML separate at the [rendering boundary](src/cli/render.rs). Use JSON for
+the complete machine report. The CLI keeps its original output-place encoding.
+The Rust API exposes the actual bytes and the named integers separately.
 
 **Machine.** Every number equals RAX's, or the run ends with an error. Nothing
 is promised for a run that is continued after a difference. Every term has that
@@ -300,6 +317,7 @@ ptrace, takes 20 seconds, and depends on the processor. `NATIVE_SEED` and
 | `lift::tests::planted_mistakes_are_found`, `lockstep::tests::a_replay_finds_planted_mistakes` | The two comparisons notice mistakes that are planted on purpose |
 | `tests/native.rs` (ignored by default) | Translations against the processor |
 | `tests/replay.rs` | Recorded instruction counts and results of six fixtures, and planted faults |
+| [`tests/interface.rs`](tests/interface.rs) | Replay API, input validation, catalog failures, CLI streams, output formats, capture destination checks, short names and ordered overrides |
 | `tests/recover.rs` | Fibonacci and factorial for every input, with altered specifications that must fail and counterexamples that are replayed in RAX |
 | `tests/pairs.rs` | Random pairs of instructions, where the second uses what the first one wrote |
 | `tests/checkout.rs` | The order program in three fixtures: 30 orders, 84 predicted fields of held-out orders, the same formulas and decisions in all builds, both sides of every decision, the credit rule with 39 probes, slices, and altered formulas that must fail |

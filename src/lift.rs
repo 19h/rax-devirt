@@ -2,7 +2,7 @@
 //!
 //! RAX decodes the instruction and names its operations. This module supplies
 //! everything SMIR leaves to its reader, each point in one place: how a narrow
-//! write treats the rest of a register ([`Build::write`]), which flags an
+//! write treats the rest of a register (`Build::write`), which flags an
 //! operation defines and which it leaves undefined, how shift counts are
 //! masked, what CALL pushes, and which byte an encoding hint selects.
 //!

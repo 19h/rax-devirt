@@ -50,6 +50,16 @@ pub enum Follow {
 }
 
 impl Follow {
+    /// Stable name used for slice selection and in reports.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Formulas => "formulas",
+            Self::Conditions => "conditions",
+            Self::Data => "data",
+            Self::Everything => "everything",
+        }
+    }
+
     pub const ALL: [Follow; 4] = [
         Follow::Formulas,
         Follow::Conditions,

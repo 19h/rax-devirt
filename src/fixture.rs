@@ -206,6 +206,53 @@ impl Fixture {
         self.manifest.output.iter().find(|p| p.name == name)
     }
 
+    pub(crate) fn input_names(&self) -> String {
+        let names: Vec<_> = self
+            .manifest
+            .input
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        if names.is_empty() {
+            return "(none)".into();
+        }
+        names.join(", ")
+    }
+
+    /// Set a scalar input or one word of a larger input by its exact name
+    /// from [`Self::input_words`]. Other bytes are unchanged. As with
+    /// [`Self::set`], this checks the width. Field ranges guide exploration
+    /// and do not restrict concrete runs.
+    pub fn set_word(&mut self, name: &str, value: u64) -> Result<(), String> {
+        if let Some(place) = self.input(name) {
+            if place.size > 8 {
+                let size = place.size;
+                return Err(format!(
+                    "input {name:?} takes {size} bytes, use @FILE or a word name"
+                ));
+            }
+            return self.set(name, value);
+        }
+        for place in &self.manifest.input {
+            let Some(mut at) = place.mem else { continue };
+            for word in place.words() {
+                let size = usize::from(word.width / 8);
+                if word.name == name {
+                    word.check_value(value)?;
+                    return self
+                        .image
+                        .write(at, &value.to_le_bytes()[..size])
+                        .map_err(|a| format!("input {name:?} covers unmapped address {a:#x}"));
+                }
+                at += size as u64;
+            }
+        }
+        Err(format!(
+            "no input or word {name:?}, inputs: {}",
+            self.input_names()
+        ))
+    }
+
     /// Give an input of up to eight bytes a value.
     pub fn set(&mut self, name: &str, value: u64) -> Result<(), String> {
         let size = self.input(name).ok_or(format!("no input {name:?}"))?.size;
@@ -280,20 +327,39 @@ impl Fixture {
         out
     }
 
-    /// Give every word of the inputs a value.
+    /// Give every word a value in [`Self::input_words`] order. Panics on
+    /// a wrong count or width. Use [`Self::try_set_values`] for external data.
     pub fn set_values(&mut self, values: &[u64]) {
-        let mut values = values.iter();
-        for place in self.manifest.input.clone() {
+        self.try_set_values(values)
+            .expect("one value for each word");
+    }
+
+    /// Set all input words. Reject a wrong count or a value that does not
+    /// fit before changing any register or byte.
+    pub fn try_set_values(&mut self, values: &[u64]) -> Result<(), String> {
+        let words = self.input_words();
+        if words.len() != values.len() {
+            return Err(format!(
+                "expected {} input words, received {}",
+                words.len(),
+                values.len()
+            ));
+        }
+        for (word, &value) in words.iter().zip(values) {
+            word.check_value(value)?;
+        }
+        let mut pairs = words.iter().zip(values);
+        for i in 0..self.manifest.input.len() {
+            let place = &self.manifest.input[i];
+            let name = place.name.clone();
             let mut bytes = Vec::new();
-            for word in place.words() {
-                let value = values.next().expect("one value for each word");
-                assert_eq!(value & !word::mask(word.width), 0, "{}", word.name);
+            while bytes.len() < place.size as usize {
+                let (word, value) = pairs.next().expect("validated word count");
                 bytes.extend(&value.to_le_bytes()[..word.width as usize / 8]);
             }
-            let set = self.set_bytes(&place.name, &bytes);
-            set.expect("checked with the manifest");
+            self.set_bytes(&name, &bytes)?;
         }
-        assert!(values.next().is_none(), "one value for each word");
+        Ok(())
     }
 
     /// Turn all inputs into variables, in the order of [`Fixture::input_words`].
@@ -352,6 +418,18 @@ fn check_together(manifest: &Manifest) -> Result<(), String> {
     match manifest.output.iter().find(|place| place.reg.len() > 1) {
         Some(place) => Err(format!("the output {:?} has two registers", place.name)),
         None => Ok(()),
+    }
+}
+
+impl Word {
+    fn check_value(&self, value: u64) -> Result<(), String> {
+        if value & !word::mask(self.width) != 0 {
+            return Err(format!(
+                "{value:#x} does not fit the {}-bit word {:?}",
+                self.width, self.name
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -423,7 +423,8 @@ pub(crate) fn in_parallel<T: Sync, R: Send>(
         done
     };
     let mut all: Vec<(usize, R)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads.max(1)).map(|_| scope.spawn(worker)).collect();
+        let workers = threads.max(1).min(items.len());
+        let handles: Vec<_> = (0..workers).map(|_| scope.spawn(worker)).collect();
         let joined = handles.into_iter().map(|h| h.join().expect("a worker"));
         joined.flatten().collect()
     });
