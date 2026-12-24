@@ -9,7 +9,7 @@ mod schedule;
 mod scope;
 mod symbols;
 
-use super::{Error, Options, Program};
+use super::{Error, EvalError, Formula, Options, Program, Strategy};
 use crate::fixture::{Fixture, Word};
 use crate::machine::{Constraint, Why};
 use crate::model::{self, ModelError};
@@ -41,12 +41,14 @@ struct Search<'a> {
     exits: Vec<Exit>,
     decisions: usize,
     joins: usize,
+    unfinished: usize,
 }
 
 pub(super) fn recover(
     fixture: &Fixture,
     schema: &[Word],
     options: &Options,
+    seed: Option<&Formula>,
 ) -> Result<(Program, String), Error> {
     let inputs = fixture.values();
     let schedule = Schedule::of(fixture, schema, &inputs, &options.limits)?;
@@ -59,6 +61,7 @@ pub(super) fn recover(
         exits: Vec::new(),
         decisions: 0,
         joins: 0,
+        unfinished: 0,
     };
     let run = model::begin(fixture, &inputs)?;
     let initial = Segment::run(run, 0, |_| true).map_err(ModelError::from)?;
@@ -78,19 +81,51 @@ pub(super) fn recover(
         &exit.values,
         search.symbols.assumed,
     )?;
-    let reason = format!(
-        "Examined {} decisions, joined {} states and reached {terminals} exits.",
-        search.decisions, search.joins
-    );
+    let decisions = counted(search.decisions, "decision");
+    let joins = counted(search.joins, "state join");
+    let exits = counted(terminals, "exit");
+    let mut reason = format!("Examined {decisions}, performed {joins} and reached {exits}.");
+
+    if search.unfinished > 0 {
+        let excluded = counted(search.unfinished, "unfinished branch");
+        let message = format!(" The decision budget excluded {excluded} from the joined result.");
+        reason.push_str(&message);
+
+        if let Some(formula) = seed
+            && let Err(EvalError::OutsideCoverage { .. }) = program.evaluate(&fixture.values())
+        {
+            program.extend(formula)?;
+            reason.push_str(" Included the recorded path separately.");
+        }
+    }
 
     Ok((program, reason))
 }
 
+fn counted(count: usize, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{count} {noun}s"),
+    }
+}
+
 impl Search<'_> {
     fn visit(&mut self) -> Result<(), Error> {
-        while let Some(pending) = self.schedule.next() {
-            if self.decisions >= self.options.limits.paths {
-                return Err(Error::DecisionLimit(self.options.limits.paths));
+        let budget = self.options.limits.paths;
+
+        while let Some(pending) = self.schedule.next(budget - self.decisions) {
+            if self.decisions >= budget {
+                if self.options.strategy != Strategy::Auto || self.exits.is_empty() {
+                    return Err(Error::DecisionLimit(budget));
+                }
+
+                self.unfinished += pending.arrivals.len();
+
+                for arrival in pending.arrivals {
+                    self.exclude(arrival);
+                }
+
+                continue;
             }
 
             let overlap = pending.overlap();
@@ -113,6 +148,23 @@ impl Search<'_> {
         }
 
         Ok(())
+    }
+
+    /// Reject the whole incoming scope, including paths that would have
+    /// taken the observed side of the next decision. Its suffix has not
+    /// reached an exit, so neither branch can supply a result.
+    fn exclude(&mut self, arrival: Arrival) {
+        let graph = &mut self.symbols.graph;
+        let scope = arrival.frame.scope.predicate(graph);
+        let (offset, pc) = arrival.trace.before(0);
+
+        self.guards.push(Constraint {
+            term: graph.un(UnOp::Not, scope),
+            value: 1,
+            why: arrival.why,
+            pc,
+            step: arrival.frame.steps + offset,
+        });
     }
 
     /// Stop immediately before the first instruction that introduces a path
@@ -155,13 +207,18 @@ impl Search<'_> {
             return Err(ModelError::Path("an unrecorded decision reached a join".into()).into());
         }
 
-        self.schedule.insert(next, site, Arrival { frame, trace });
+        let arrival = Arrival {
+            frame,
+            trace,
+            why: first.why,
+        };
+        self.schedule.insert(next, site, arrival);
 
         Ok(())
     }
 
     fn prefix(&mut self, arrival: Arrival, overlap: usize) -> Result<Frame, Error> {
-        let Arrival { frame, trace } = arrival;
+        let Arrival { frame, trace, .. } = arrival;
         let (steps, pc) = trace.before(overlap);
 
         if steps == 0 {
@@ -187,53 +244,83 @@ impl Search<'_> {
         Ok(checkpoint)
     }
 
+    /// An indirect transfer or an indexed address can have several distinct
+    /// outcomes. Ask for the complement of everything already seen, keeping
+    /// the original frame and scope for each new witness.
     fn split(&mut self, frame: Frame, next: usize) -> Result<(), Error> {
         let primary = self.step(&frame, frame.witness.clone())?;
+        let Some(reason) = primary.reason else {
+            return self.advance(primary.frame, next);
+        };
 
         let active = frame.scope.predicate(&mut self.symbols.graph);
-        let alternative = self.symbols.alternative(
-            active,
-            primary.taken,
-            &frame.witness,
-            &self.options.limits.solver,
-        );
-        let secondary = alternative
-            .map(|inputs| self.step(&frame, inputs))
-            .transpose()?;
-        self.require_coverage(&frame, active, &primary, secondary.as_ref());
-        self.advance(primary.frame, next)?;
+        let mut covered = primary.taken;
+        let mut successors = vec![primary.frame];
 
-        if let Some(other) = secondary {
-            self.advance(other.frame, next)?;
+        while self.symbols.graph.as_const(covered) != Some(1) {
+            let alternative = self.symbols.alternative(
+                active,
+                covered,
+                &frame.witness,
+                &self.options.limits.solver,
+            );
+            let Some(inputs) = alternative else {
+                break;
+            };
+
+            // A binary split costs one decision. Each further destination
+            // requires another split of the still-uncovered alternatives.
+            if successors.len() >= 2 && !self.reserve_decision()? {
+                break;
+            }
+
+            let other = self.step(&frame, inputs)?;
+            let graph = &mut self.symbols.graph;
+            let opposite = graph.un(UnOp::Not, covered) == other.taken
+                || graph.un(UnOp::Not, other.taken) == covered;
+            covered = if opposite {
+                graph.constant(1, 1)
+            } else {
+                graph.bin(BinOp::Or, covered, other.taken)
+            };
+
+            successors.push(other.frame);
+        }
+
+        self.require_coverage(&frame, active, covered, reason);
+
+        for successor in successors {
+            self.advance(successor, next)?;
         }
 
         Ok(())
     }
 
-    /// Every reachable split must take a recovered edge. With the queue
-    /// drained and no failed segment, induction over the visits then puts each
-    /// accepted input at an exit. Complementary arms need no runtime check.
-    fn require_coverage(
-        &mut self,
-        frame: &Frame,
-        active: TermId,
-        primary: &Successor,
-        secondary: Option<&Successor>,
-    ) {
-        let Some(why) = primary.reason else {
-            return;
-        };
+    fn reserve_decision(&mut self) -> Result<bool, Error> {
+        let budget = self.options.limits.paths;
+
+        if self.decisions < budget {
+            self.decisions += 1;
+
+            return Ok(true);
+        }
+
+        if self.options.strategy != Strategy::Auto {
+            return Err(Error::DecisionLimit(budget));
+        }
+
+        self.unfinished += 1;
+
+        Ok(false)
+    }
+
+    /// Every reachable split must take a recovered edge. With unfinished
+    /// states excluded, each accepted input therefore reaches a checked exit.
+    fn require_coverage(&mut self, frame: &Frame, active: TermId, covered: TermId, why: Why) {
         let graph = &mut self.symbols.graph;
-        let mut covered = primary.taken;
 
-        if let Some(other) = secondary {
-            if graph.un(UnOp::Not, covered) == other.taken
-                || graph.un(UnOp::Not, other.taken) == covered
-            {
-                return;
-            }
-
-            covered = graph.bin(BinOp::Or, covered, other.taken);
+        if graph.as_const(covered) == Some(1) {
+            return;
         }
 
         let skipped = graph.un(UnOp::Not, active);

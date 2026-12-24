@@ -71,6 +71,9 @@ devirt run "$image" --start "$entry" --stop "$stop" \
   with `--raw-base ADDRESS`. The PE loader maps sections and headers. Supply
   any required process state yourself. Windows startup and imports are outside
   this loader's scope.
+- Use `-` as the target to pipe image bytes directly to `run` with `--start`
+  or `--layout`. Close the input stream after sending the image. This works
+  for flat bytes, ELF, PE32+ and Linux ELF startup.
 - Use `NAME=REG[:BYTES]`, `NAME=REG+REG[:BYTES]` for copies of one input, or
   `NAME=@ADDRESS[:BYTES]` for memory. Widths default to eight **bytes**. Copies
   must agree in the declared low bytes after applying `-s`. Large memory places
@@ -80,8 +83,10 @@ devirt run "$image" --start "$entry" --stop "$stop" \
   for direct starts. These changes apply in memory only.
 - `--layout FIXTURE` supplies only the boundaries and input/output declarations
   from a TOML file. The target supplies its own bytes. Use `--capture` to run a
-  Linux ELF in RAX until the entry, optionally with `--stdin FILE`. Startup
-  state replaces manual setup, and `--capture-limit` bounds startup separately.
+  Linux ELF in RAX until the entry, optionally with `--stdin FILE`. When the
+  executable comes from a file, use `--stdin -` to pipe the guest's data.
+  Startup state replaces manual setup, and `--capture-limit` bounds startup
+  separately.
 - For a repeatable, hash-checked setup, pass the TOML file itself as the target.
   The manifest accepts either `image` or `elf` as its image path. All names,
   locations, initial values and declared ranges come from the supplied setup.
@@ -102,10 +107,17 @@ and runtime guards still apply outside them.
 | `guarded` | Only inputs satisfying the recovered guards get a result |
 
 Coverage describes transitions. A loop can still exceed its instruction
-budget. `--strategy auto` selects from the observed computation. Use
-`complete` to require exhaustive transitions, `join` to merge bounded
-alternatives, or `guarded` to keep the specified paths. `--paths`,
-`--path-limit`, `--limit`, `--merge` and `--threads` control the work.
+budget. `--strategy auto` selects from the observed computation. If the
+decision budget runs out during a join, it keeps completed paths and checks
+guards that exclude unfinished ones. The report explains when this happened.
+Use `complete` to require exhaustive transitions, `join` to require that
+the join search finish within budget, or `guarded` to keep the specified
+paths. Even a finished join can have guards.
+
+For a missed check, keep it held out. Supply known bounds with `--range`,
+raise the search budget with `--paths`, or supply a separate `--case` on
+the missing path. `--path-limit`, `--limit`, `--merge` and `--threads`
+control the other budgets.
 See [the contracts](DESIGN.md#contracts) for assumptions and
 [known limits](DESIGN.md#known-limits) for unsupported cases.
 
@@ -114,11 +126,6 @@ operations, lookups, table bytes and guards. Dependencies are syntactic.
 They name the inputs to a value or decision and can include terms that
 cancel. A local `v` number refers to a slot in one transfer. Large exports
 store the computation as a compact sequence of word operations.
-
-For a small symbolic run in the full workspace, try
-`devirt replay factorial -s n=5 -u n --conditions 3`. Expect 24 instructions,
-a result of 120 and six branch conditions, with the first three shown.
-The expression applies to this path.
 
 ## Commands
 
@@ -140,6 +147,11 @@ The expression applies to this path.
 defaults. `list` checks each TOML file and its image hash independently.
 Six of the seven project fixtures refer to other directories in the full
 workspace. You can run any verified fixture even if others are unavailable.
+
+For a small symbolic run in the full workspace, try
+`devirt replay factorial -s n=5 -u n --conditions 3`. Expect 24 instructions,
+a result of 120 and six branch conditions, with the first three shown.
+The expression applies to this path.
 
 ### Select a fixture and set inputs
 
@@ -228,6 +240,9 @@ listing indexes that route's code. Select the first route whose guards
 hold, then assign its results in parallel. `EvalError` distinguishes malformed
 inputs, uncovered paths, missing table entries and exhausted budgets.
 `Fixture::from_bytes` and `Fixture::from_flat` accept in-memory images.
+For Linux startup, [`Capture::from_bytes`](src/capture.rs) accepts the
+guest executable name, ELF bytes, guest stdin, entry address and startup
+instruction limit. It returns the registers and memory at the entry.
 
 ### Checked replay
 

@@ -24,7 +24,7 @@ use crate::formula::{self, Formula};
 use crate::machine::{Policy, Why, register_input};
 use crate::model::{self, ModelError};
 use crate::segment::SegmentError;
-use crate::term::Node;
+use crate::term::{Node, TermId};
 use crate::{Fixture, ReplayError, ReplayOptions, replay};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
@@ -133,7 +133,7 @@ pub enum Error {
     AddressOverflow,
     #[error("no path reached the region's stop")]
     NoExit,
-    #[error("joined recovery reached the budget of {0} decisions")]
+    #[error("joined recovery reached its decision budget of {0}")]
     DecisionLimit(usize),
 }
 
@@ -262,17 +262,17 @@ impl Options {
     ) -> Result<(Program, Strategy, String), Error> {
         match self.strategy {
             Strategy::Complete => return self.complete(fixture),
-            Strategy::Join => return self.join(fixture, schema),
+            Strategy::Join => return self.join(fixture, schema, None),
             Strategy::Guarded | Strategy::Auto => {}
         }
 
         let formula = self.lift(fixture)?;
         let reason = if self.strategy == Strategy::Guarded {
             "Guarded path recovery was requested.".into()
-        } else if formula.counts.lookups != 0 {
-            "Symbolic table reads remain in the computation.".into()
         } else if formula.assumptions.is_empty() {
             "The merged computation needs no path guards.".into()
+        } else if !can_expand_tables(&formula, self.limits.paths) {
+            "Kept symbolic table reads because their address ranges exceed the path budget.".into()
         } else {
             let result = self.search(fixture, &formula, schema);
 
@@ -300,32 +300,30 @@ impl Options {
         formula: &Formula,
         schema: &[Word],
     ) -> Result<(Program, Strategy, String), Error> {
-        let bounded = schema
-            .iter()
-            .any(|word| word.min != 0 || word.max < crate::word::mask(word.width));
         let depth = self.limits.paths.ilog2() as usize;
 
-        // A narrow interface can still carry a pointer or a loop count.
-        // Declaring a range must not reduce such a search to two witnesses
-        // at the endpoints. Try complete transitions and scoped memory first.
-        let small = formula.assumptions.len() <= depth && (!bounded || schema.len() <= depth);
+        // A short seed path on a wide interface can be an early exit.
+        // For a small interface or a regular loop, try exhaustive transitions
+        // and scoped memory before joining alternatives, even with ranges.
+        let small = formula.assumptions.len() <= depth && schema.len() <= depth;
 
         if small || periodic(formula) {
             match self.explore(fixture, formula, schema) {
-                Err(Error::Analysis(error)) if bounded && can_retain_path(&error) => {}
+                Err(Error::Analysis(error)) if can_retain_path(&error) => {}
                 outcome => return outcome,
             }
         }
 
-        self.join(fixture, schema)
+        self.join(fixture, schema, Some(formula))
     }
 
     fn join(
         &self,
         fixture: &Fixture,
         schema: &[Word],
+        seed: Option<&Formula>,
     ) -> Result<(Program, Strategy, String), Error> {
-        let (program, reason) = join::recover(fixture, schema, self)?;
+        let (program, reason) = join::recover(fixture, schema, self, seed)?;
 
         Ok((program, Strategy::Join, reason))
     }
@@ -372,6 +370,39 @@ impl Options {
 
         Ok((program, Strategy::Complete, reason.into()))
     }
+}
+
+/// Estimate the cost of specializing symbolic reads. A tiny dispatch table
+/// can be cheaper to explore than to keep as a guard. This estimate guides
+/// strategy selection only. Search still has to check every transition.
+fn can_expand_tables(formula: &Formula, paths: usize) -> bool {
+    let mut remaining = paths as u64;
+
+    if formula.counts.lookups == 0 {
+        return true;
+    }
+
+    if formula.counts.lookups > remaining {
+        return false;
+    }
+
+    let graph = &formula.graph;
+
+    for index in 0..graph.len() {
+        let term = TermId::from_index(index);
+
+        if let Node::Load { addr, .. } = graph.node(term) {
+            let (first, last) = graph.bounds(addr);
+
+            if last - first >= remaining {
+                return false;
+            }
+
+            remaining /= last - first + 1;
+        }
+    }
+
+    true
 }
 
 fn address_window(fixture: &Fixture, formula: &Formula) -> Result<Option<model::Window>, Error> {

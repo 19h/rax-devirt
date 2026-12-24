@@ -180,9 +180,15 @@ a new concrete replay, including when a complete model was found.
 
 **Joined paths.** The [schedule](src/devirtualize/join/schedule.rs) uses a
 reference order of decisions and recent instruction and data addresses to
-choose where to attempt a join. An input near a declared upper bound can
-expose more decisions than the seed. The order influences cost and coverage
-only. Re-execution locates the common suffix before the decision. At a shared
+choose where to attempt a join. The [reference search](src/devirtualize/join/schedule/reference.rs)
+tries declared upper bounds and a populated input. If a word tested on
+entry and again later has no upper bound, the search can double that word
+while doing so adds decisions and the trace reaches the stop. The schedule
+reserves part of the
+decision budget for remaining sites so a detour through a loop cannot
+consume all the work. The order influences cost and coverage only.
+
+Re-execution locates the common suffix before the decision. At a shared
 instruction boundary the [frame](src/devirtualize/join/frame.rs) preserves
 every symbolic place and every difference in registers, flags and memory.
 Selections use the incoming path predicates. Each alternative witness is
@@ -190,6 +196,14 @@ evaluated in the graph and drives a checked execution. At each split a
 reachable input must take a recovered edge. Otherwise the program rejects
 it. A reported joined step is based on the longest predecessor at each join,
 so it can exceed the instruction count of the seed.
+
+If the decision budget runs out after an exit, automatic mode keeps the
+finished transfers. Each queued state contributes a guard rejecting its
+entire incoming path predicate. An accepted input must therefore follow
+recovered edges to a finished exit. If these guards exclude the seed, its
+original checked path is a separate alternative. Explicit joined recovery
+returns a budget error instead. Neither mode consults the held-out checks
+to choose a trace, add an alternative or discard a guard.
 
 **Coverage.** A transfer selects all its next values in parallel. Entry is
 block zero. A missing destination means return. `all_words` covers the input
@@ -269,6 +283,13 @@ before the guest sees it. A thread has arrived when its last system call has
 returned, it has no signal to take, and the page can be executed. A guest that
 sleeps is waited for, a minute in all. Pages that it never touched are read from
 their file and not through the guest, and one that cannot be read is an error.
+
+The [capture API](src/capture.rs) hashes and starts the same owned ELF
+bytes whether they come from a file or from memory. The guest sees a
+root-relative executable name derived from the last path component. With
+a piped target that name is `/-`. Programs that inspect their own name
+can behave differently if the name changes. The single-command CLI accepts
+one standard input stream, for either the image or guest input.
 
 **Rounds.** A term `m` over the state counts the rounds left if the body is
 taken exactly when `m` is not 0, and `m` is less by one after it. Both are
@@ -382,7 +403,7 @@ ptrace, takes 20 seconds, and depends on the processor. `NATIVE_SEED` and
 | `tests/native.rs` (ignored by default) | Translations against the processor |
 | `tests/replay.rs` | Recorded instruction counts and results of six fixtures, and planted faults |
 | [`tests/interface.rs`](tests/interface.rs) | Replay API, input validation, catalog failures, CLI streams, output formats, capture destination checks, short names and ordered overrides |
-| [`tests/workflow.rs`](tests/workflow.rs) | Synthetic ELF, PE and flat programs without a catalog, ordered checks, precise words, HTML escaping, rejected arguments and clean standalone output |
+| [`tests/workflow.rs`](tests/workflow.rs) | Piped synthetic ELF, PE and flat programs without a catalog, Linux startup from memory, ordered checks, precise words, HTML escaping, rejected arguments and clean standalone output |
 | [`devirtualize::tests`](src/devirtualize/tests.rs) | Joined state and guards, early validation, address bounds and aliases, alternate loop discovery, tables, held-out checks and compilation of the exported Rust module |
 | [`devirtualize::tests::export`](src/devirtualize/tests/export.rs) | Standalone evaluator checks on loops, lookup data, rejected inputs and boundary cases of each word operation. The JavaScript check needs Node.js and is ignored by default |
 | `tests/recover.rs` | Fibonacci and factorial for every input, with altered specifications that must fail and counterexamples that are replayed in RAX |

@@ -10,7 +10,7 @@ mod view;
 mod workflow;
 
 use args::{Cli, Command, Format};
-use clap::{CommandFactory, Parser};
+use clap::CommandFactory;
 use serde_json::{Value, json};
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
@@ -21,7 +21,7 @@ pub fn run() -> ExitCode {
     if std::env::args_os().len() == 1 {
         return finish(Cli::command().print_help().map(|()| true));
     }
-    let cli = Cli::parse();
+    let cli = Cli::arguments();
     let terminal = io::stdout().is_terminal();
     let format = match cli.format {
         Format::Auto if terminal => Format::Text,

@@ -261,6 +261,78 @@ fn a_sufficient_range_does_not_replace_a_less_restrictive_guard() {
 }
 
 #[test]
+fn all_destinations_of_an_indirect_jump_can_reach_a_join() {
+    let mut code = vec![
+        0x83, 0xe7, 3, // and edi, 3
+        0xc1, 0xe7, 3, // shl edi, 3
+        0x48, 0x8d, 0x05, 5, 0, 0, 0, // lea rax, [rip + 5]
+        0x48, 0x01, 0xf8, // add rax, rdi
+        0xff, 0xe0, // jmp rax
+    ];
+    let values = [11, 33, 8, 47];
+
+    for (value, distance) in values.into_iter().zip([25, 17, 9, 1]) {
+        code.extend([0xb8, value, 0, 0, 0]); // mov eax, value
+        code.extend([0xeb, distance, 0x90]); // jmp end, padding
+    }
+
+    code.push(0x90);
+    let mut fixture = program(&code, 0);
+    fixture.manifest.input[0].size = 1;
+    let mut options = Options {
+        strategy: Strategy::Join,
+        checks: vec![vec![1], vec![2], vec![255]],
+        ..Options::default()
+    };
+
+    let recovery = devirtualize(&fixture, &options).unwrap();
+    let program = recovery.program;
+
+    assert_eq!(program.coverage(), Coverage::AllWords);
+
+    for index in 0..=255 {
+        let expected = u64::from(values[index & 3]);
+        let predicted = program.evaluate(&[index as u64]).unwrap();
+
+        assert_eq!(predicted, [expected]);
+    }
+
+    options.limits.paths = 1;
+    let strict = devirtualize(&fixture, &options);
+
+    assert!(matches!(strict, Err(Error::DecisionLimit(1))));
+}
+
+#[test]
+fn a_small_table_controlling_a_branch_can_be_explored_automatically() {
+    let code = [
+        0x83, 0xe7, 3, // and edi, 3
+        0x0f, 0xb6, 0x04, 0x3e, // movzx eax, byte ptr [rsi + rdi]
+        0xa8, 1, // test al, 1
+        0x74, 3, // je end
+        0x83, 0xc0, 7, // add eax, 7
+        0x90,
+    ];
+    let mut fixture = program(&code, 0);
+    fixture.image.write(DATA, &[11, 33, 8, 47]).unwrap();
+    let options = Options {
+        policy: Policy {
+            lookups: true,
+            merge: 0,
+        },
+        checks: vec![vec![1], vec![2], vec![255]],
+        ..Options::default()
+    };
+    let recovery = devirtualize(&fixture, &options).unwrap();
+
+    assert_eq!(recovery.program.coverage(), Coverage::AllWords);
+    assert_eq!(recovery.sample.outputs, [18]);
+    assert_eq!(recovery.checks[0].outputs, [40]);
+    assert_eq!(recovery.checks[1].outputs, [8]);
+    assert_eq!(recovery.checks[2].outputs, [54]);
+}
+
+#[test]
 fn joined_paths_keep_both_constant_and_symbolic_differences() {
     // Start with a constant. The low bit enables a store to the stack.
     // A separate bit selects whether to add the stored word to the result.
@@ -288,6 +360,13 @@ fn joined_paths_keep_both_constant_and_symbolic_differences() {
     }
 }
 
+fn add_toggle(fixture: &mut Fixture) {
+    let mut toggle = fixture.manifest.input[0].clone();
+    toggle.name = "toggle".into();
+    toggle.reg = vec!["rcx".into()];
+    fixture.manifest.input.push(toggle);
+}
+
 #[test]
 fn nested_exits_do_not_give_the_outer_result_an_inner_dependency() {
     let code = [
@@ -302,10 +381,7 @@ fn nested_exits_do_not_give_the_outer_result_an_inner_dependency() {
         0x90,
     ];
     let mut fixture = program(&code, 0);
-    let mut input = fixture.manifest.input[0].clone();
-    input.name = "toggle".into();
-    input.reg = vec!["rcx".into()];
-    fixture.manifest.input.push(input);
+    add_toggle(&mut fixture);
 
     let mut output = fixture.manifest.output[0].clone();
     output.name = "flag".into();
@@ -324,6 +400,123 @@ fn nested_exits_do_not_give_the_outer_result_an_inner_dependency() {
     assert_eq!(outputs[0].dependencies, ["x"]);
     assert_eq!(outputs[1].dependencies, ["x", "toggle"]);
     assert_eq!(recovered.checks[2].outputs, [33, 7]);
+}
+
+fn thresholds(seed: u64) -> Fixture {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0x48, 0x85, 0xff, // test rdi, rdi
+        0x74, 21, // je end
+        0x83, 0xc0, 1, // add eax, 1
+        0x48, 0x83, 0xff, 2, // cmp rdi, 2
+        0x72, 12, // jb end
+        0x83, 0xc0, 2, // add eax, 2
+        0x48, 0x83, 0xff, 4, // cmp rdi, 4
+        0x72, 3, // jb end
+        0x83, 0xc0, 4, // add eax, 4
+        0x90,
+    ];
+
+    program(&code, seed)
+}
+
+#[test]
+fn a_partial_join_preserves_finished_exits_and_rejects_pending_inputs() {
+    let mut options = Options {
+        policy: Policy::default(),
+        limits: model::Options {
+            paths: 2,
+            ..model::Options::default()
+        },
+        checks: vec![vec![0], vec![1]],
+        ..Options::default()
+    };
+
+    for seed in [1, 3] {
+        let recovery = devirtualize(&thresholds(seed), &options).unwrap();
+        let program = recovery.program;
+
+        assert_eq!(recovery.strategy, Strategy::Join);
+        assert_eq!(program.coverage(), Coverage::Guarded);
+        assert_eq!(program.evaluate(&[0]).unwrap(), [0]);
+        assert_eq!(program.evaluate(&[1]).unwrap(), [1]);
+
+        for input in 2..=255 {
+            let result = program.evaluate(&[input]);
+
+            if seed == 3 && input < 4 {
+                assert_eq!(result.unwrap(), [3]);
+            } else {
+                assert!(matches!(result, Err(EvalError::OutsideCoverage { .. })));
+            }
+        }
+    }
+
+    options.strategy = Strategy::Join;
+    let strict = devirtualize(&thresholds(1), &options);
+
+    assert!(matches!(strict, Err(Error::DecisionLimit(2))));
+}
+
+#[test]
+fn an_early_exit_on_a_wide_input_still_reaches_the_next_alternative() {
+    let mut fixture = thresholds(0);
+    add_toggle(&mut fixture);
+
+    let options = Options {
+        policy: Policy::default(),
+        limits: model::Options {
+            paths: 2,
+            ..model::Options::default()
+        },
+        checks: vec![vec![1, 0], vec![1, 5]],
+        ..Options::default()
+    };
+    let recovery = devirtualize(&fixture, &options).unwrap();
+    let outside = recovery.program.evaluate(&[2, 0]);
+
+    assert_eq!(recovery.sample.outputs, [0]);
+    assert_eq!(recovery.checks[0].outputs, [1]);
+    assert_eq!(recovery.checks[1].outputs, [1]);
+    assert!(matches!(outside, Err(EvalError::OutsideCoverage { .. })));
+}
+
+#[test]
+fn an_unbounded_detour_cannot_starve_the_remaining_branches() {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0x48, 0x85, 0xff, // test rdi, rdi
+        0x74, 7, // je after_loop
+        0xff, 0xc0, // inc eax
+        0x48, 0xff, 0xcf, // dec rdi
+        0x75, 0xf9, // jne loop
+        0x48, 0x85, 0xc9, // test rcx, rcx
+        0x74, 3, // je end
+        0x83, 0xc0, 17, // add eax, 17
+        0x90,
+    ];
+    let mut fixture = program(&code, 0);
+    add_toggle(&mut fixture);
+
+    let options = Options {
+        policy: Policy::default(),
+        limits: model::Options {
+            paths: 3,
+            ..model::Options::default()
+        },
+        checks: vec![vec![0, 1], vec![1, 0], vec![1, 1]],
+        ..Options::default()
+    };
+    let recovery = devirtualize(&fixture, &options).unwrap();
+    let program = recovery.program;
+
+    assert_eq!(recovery.strategy, Strategy::Join);
+    assert_eq!(program.evaluate(&[0, 9]).unwrap(), [17]);
+    assert_eq!(program.evaluate(&[1, 9]).unwrap(), [18]);
+    assert!(matches!(
+        program.evaluate(&[2, 0]),
+        Err(EvalError::OutsideCoverage { .. })
+    ));
 }
 
 #[test]

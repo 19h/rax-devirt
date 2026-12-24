@@ -13,6 +13,7 @@ use devirt::micro::Reg;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 pub(super) struct Prepared {
@@ -123,7 +124,8 @@ impl Direct {
         };
         let input_hash = hex(&Sha256::digest(&stdin));
         let limit = self.capture_limit.unwrap_or(10_000_000_000);
-        let capture = Capture::new(path, stdin, manifest.start, limit)?;
+        let bytes = read(path)?;
+        let capture = Capture::from_bytes(path, bytes, stdin, manifest.start, limit)?;
 
         manifest.rflags = capture.cpu.rflags();
 
@@ -150,6 +152,16 @@ impl Direct {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, Error> {
+    if path.as_os_str() == "-" {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("standard input: {error}"))?;
+
+        return Ok(bytes);
+    }
+
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
 
     Ok(bytes)

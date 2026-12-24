@@ -2,13 +2,12 @@
 //! several visits to a shared handler. The key affects scheduling only. Every
 //! merge still compares complete machine states at the same program counter.
 
+mod reference;
+
 use super::Frame;
-use crate::devirtualize::can_retain_path;
 use crate::fixture::{Fixture, Word};
-use crate::machine::Machine;
+use crate::machine::{Machine, Why};
 use crate::model::{self, ModelError};
-use crate::segment::Segment;
-use crate::word::mask;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,6 +38,7 @@ impl Site {
 pub(super) struct Arrival {
     pub frame: Frame,
     pub trace: Suffix,
+    pub why: Why,
 }
 
 /// Only a shared suffix can move a join earlier. Keeping a bounded tail
@@ -90,6 +90,7 @@ pub(super) struct Schedule {
     order: Vec<Site>,
     buckets: Vec<Vec<Arrival>>,
     detours: VecDeque<Pending>,
+    budget: usize,
 }
 
 impl Schedule {
@@ -99,82 +100,14 @@ impl Schedule {
         inputs: &[u64],
         limits: &model::Options,
     ) -> Result<Self, ModelError> {
-        let mut schedule = Self::record(fixture, inputs, limits)?;
-        let mut upper = inputs.to_vec();
-
-        for (value, word) in upper.iter_mut().zip(schema) {
-            if word.max < mask(word.width) {
-                *value = word.max;
-            }
-        }
-
-        // A loop may skip the body on every empty record. Exercise the
-        // declared bounds both with the original payload and with zero words
-        // raised to the first admissible positive value. These traces order
-        // the search only. They never add restrictions to the computation.
-        if upper != inputs {
-            schedule.consider(fixture, &upper, limits)?;
-        }
-
-        let mut populated = upper.clone();
-
-        for (value, word) in populated.iter_mut().zip(schema) {
-            if *value == 0 && word.max > 0 {
-                *value = word.min.max(1);
-            }
-        }
-
-        if populated != upper && populated != inputs {
-            schedule.consider(fixture, &populated, limits)?;
-        }
-
-        Ok(schedule)
-    }
-
-    fn consider(
-        &mut self,
-        fixture: &Fixture,
-        candidate: &[u64],
-        limits: &model::Options,
-    ) -> Result<(), ModelError> {
-        match Self::record(fixture, candidate, limits) {
-            Ok(other) if other.order.len() > self.order.len() => *self = other,
-            Err(error) if !can_retain_path(&error) => return Err(error),
-            _ => {}
-        }
-
-        Ok(())
-    }
-
-    fn record(
-        fixture: &Fixture,
-        inputs: &[u64],
-        limits: &model::Options,
-    ) -> Result<Self, ModelError> {
-        let run = model::begin(fixture, inputs)?;
-        let mut order = Vec::new();
-        let mut seen = 0;
-        let mut site = Site::default();
-
-        Segment::run(run, limits.steps, |machine| {
-            let count = machine.constraints().len();
-
-            if count > seen {
-                order.push(site);
-                seen = count;
-            }
-
-            site.observe(machine);
-
-            machine.cpu.pc == fixture.manifest.stop || order.len() == limits.paths
-        })?;
-
+        let order = reference::select(fixture, schema, inputs, limits)?;
         let buckets = (0..order.len()).map(|_| Vec::new()).collect();
 
         Ok(Self {
             order,
             buckets,
             detours: VecDeque::new(),
+            budget: limits.paths,
         })
     }
 
@@ -201,22 +134,29 @@ impl Schedule {
         });
     }
 
-    pub fn next(&mut self) -> Option<Pending> {
-        if let Some(pending) = self.detours.pop_front() {
+    pub fn next(&mut self, remaining: usize) -> Option<Pending> {
+        let Some(index) = self.buckets.iter().position(|bucket| !bucket.is_empty()) else {
+            return self.detours.pop_front();
+        };
+
+        // A detour usually rejoins a later decision, so process it first
+        // while there is room. A loop can keep adding detours forever.
+        // Keep at most half the budget for reaching the remaining sites,
+        // allowing one visit and one alternate per site.
+        let tail = self.order.len() - index;
+        let reserve = tail.saturating_mul(2).min(self.budget.div_ceil(2));
+
+        if remaining > reserve
+            && let Some(pending) = self.detours.pop_front()
+        {
             return Some(pending);
         }
-
-        let (index, bucket) = self
-            .buckets
-            .iter_mut()
-            .enumerate()
-            .find(|(_, bucket)| !bucket.is_empty())?;
 
         Some(Pending {
             start: index,
             next: index + 1,
             site: self.order[index],
-            arrivals: std::mem::take(bucket),
+            arrivals: std::mem::take(&mut self.buckets[index]),
         })
     }
 }

@@ -40,9 +40,13 @@ fn region(code: &[u8], args: &[&str]) -> Output {
 }
 
 fn image(bytes: &[u8], stop: u64, args: &[&str]) -> Output {
+    stream(bytes, ADDRESS, stop, args)
+}
+
+fn stream(bytes: &[u8], start: u64, stop: u64, args: &[&str]) -> Output {
     let mut child = command()
-        .args(["devirtualize", "/dev/stdin", "--start"])
-        .arg(format!("{ADDRESS:#x}"))
+        .args(["devirtualize", "-", "--start"])
+        .arg(format!("{start:#x}"))
         .arg("--stop")
         .arg(stop.to_string())
         .args(args)
@@ -80,6 +84,58 @@ fn sum(output: &str, extra: &[&str]) -> String {
     assert!(response.stderr.is_empty(), "{response:?}");
 
     String::from_utf8(response.stdout).unwrap()
+}
+
+#[test]
+fn a_streamed_linux_image_can_supply_the_region_state_without_a_file() {
+    let code = [
+        0xb8, 41, 0, 0, 0, // mov eax, 41
+        0x48, 0xff, 0xc0, // inc rax
+        0x90,
+    ];
+    let bytes = elf(&code);
+    let args = [
+        "--capture",
+        "--input",
+        "initial=rax",
+        "--output",
+        "total=rax",
+        "--check",
+        "initial=91",
+    ];
+    let response = stream(&bytes, ADDRESS + 5, ADDRESS + 8, &args);
+
+    assert!(response.status.success(), "{response:?}");
+
+    let result: Value = serde_json::from_slice(&response.stdout).unwrap();
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+
+    assert_eq!(result["startup"]["program_sha256"], digest);
+    assert_eq!(result["startup"]["instructions"], 1);
+    assert_eq!(result["inputs"][0]["value"], 41);
+    assert_eq!(result["outputs"][0]["value"], 42);
+    assert_eq!(result["checks"][0]["outputs"], json!([92]));
+}
+
+#[test]
+fn the_image_and_guest_cannot_consume_the_same_stream() {
+    let response = command()
+        .args([
+            "run",
+            "-",
+            "--layout",
+            "unavailable",
+            "--capture",
+            "--stdin",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    let diagnostic = String::from_utf8(response.stderr).unwrap();
+
+    assert_eq!(response.status.code(), Some(2));
+    assert!(response.stdout.is_empty());
+    assert!(diagnostic.contains("standard input"), "{diagnostic}");
 }
 
 #[test]

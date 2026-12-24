@@ -1,6 +1,8 @@
 //! Parsing only. No manifest or binary is opened until clap accepts the command.
 
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser};
+use clap::builder::PossibleValuesParser;
+use clap::error::ErrorKind;
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use devirt::fixture::{Patch, Place, Region, hex};
 use devirt::micro::Reg;
 use devirt::{ReplayOptions, detect, formula, model, slice::Follow};
@@ -44,6 +46,26 @@ pub(super) struct Cli {
     /// Report format.
     #[arg(long, global = true, value_enum, default_value_t)]
     pub format: Format,
+}
+
+impl Cli {
+    pub(super) fn arguments() -> Self {
+        let cli = Self::parse();
+
+        if let Command::Run(run) = &cli.command
+            && run.program.inputs.manifest.as_os_str() == "-"
+            && let Some(input) = &run.region.stdin
+            && input.as_os_str() == "-"
+        {
+            let message = "the image and --stdin cannot both read standard input";
+
+            Self::command()
+                .error(ErrorKind::ArgumentConflict, message)
+                .exit();
+        }
+
+        cli
+    }
 }
 
 #[derive(Subcommand)]
@@ -167,7 +189,8 @@ pub(super) enum Language {
 #[derive(Args)]
 #[command(mut_arg("manifest", |argument| argument
     .value_name("TARGET")
-    .help("Fixture ID, TOML path, or x86-64 image with --start or --layout")))]
+    .requires_if("-", "region")
+    .help("Fixture ID, TOML path, or x86-64 image with --start or --layout. Use - to pipe an image")))]
 #[command(mut_arg("set", |argument| argument
     .help("Apply NAME=NUMBER or NAME=@FILE to the seed, in argument order")))]
 #[command(mut_arg("limit", |argument| argument.value_parser(clap::value_parser!(u64).range(1..))))]
@@ -264,7 +287,7 @@ pub(super) struct Direct {
         conflicts_with_all = ["register", "map", "data", "rflags", "raw_base"],
     )]
     pub capture: bool,
-    /// Standard input for the captured Linux program.
+    /// Standard input for the captured Linux program. Use - to pipe guest data.
     #[arg(long, value_name = "FILE", requires = "capture")]
     pub stdin: Option<PathBuf>,
     /// Maximum startup instructions before the region (default 10 billion).

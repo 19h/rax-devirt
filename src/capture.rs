@@ -104,34 +104,53 @@ impl Capture {
         at: u64,
         limit: u64,
     ) -> Result<Capture, CaptureError> {
-        Capture::patient(program, input, at, limit, PATIENCE)
+        let bytes = std::fs::read(program)
+            .map_err(|error| CaptureError::Io(program.display().to_string(), error))?;
+
+        Self::from_bytes(program, bytes, input, at, limit)
+    }
+
+    /// Start a Linux ELF already in memory, with the same limits as
+    /// [`Self::new`]. The last component of `program` supplies the guest
+    /// executable name and argv[0]. The host path is never opened.
+    pub fn from_bytes(
+        program: &Path,
+        bytes: Vec<u8>,
+        input: Vec<u8>,
+        at: u64,
+        limit: u64,
+    ) -> Result<Capture, CaptureError> {
+        Self::patient(program, bytes, input, at, limit, PATIENCE)
     }
 
     fn patient(
         program: &Path,
+        bytes: Vec<u8>,
         input: Vec<u8>,
         at: u64,
         limit: u64,
         patience: Duration,
     ) -> Result<Capture, CaptureError> {
-        let io = |e| CaptureError::Io(program.display().to_string(), e);
         let start = |e: &dyn std::fmt::Display| CaptureError::Start(e.to_string());
-        let bytes = std::fs::read(program).map_err(io)?;
         let program_sha256 = crate::fixture::hex(&Sha256::digest(&bytes));
         let name = program.file_name().unwrap_or_default().to_string_lossy();
         let path = format!("/{name}");
         let argv = vec![path.clone().into_bytes()];
+
         let mut config = LinuxConfig::embedded(path.clone(), argv, Vec::new(), input, CONSOLE)
             .map_err(|e| start(&e))?;
         config
             .select_native_runtime(&Files::default())
             .map_err(|e| start(&e))?;
+
         let Console::Captured(console) = config.console.clone() else {
             unreachable!("a closed guest has a captured console");
         };
+
         let clock = Arc::new(TimingContext::with_mode(ClockMode::Retired));
         let mut guest = {
             let _clock = clock.enter();
+
             LinuxProcess::spawn(config, ImageFile::new(bytes, path)).map_err(|e| start(&e))?
         };
 
@@ -140,19 +159,23 @@ impl Capture {
         let mut waited = Duration::ZERO;
         let cpu = loop {
             let left = limit.saturating_sub(executed());
+
             if left == 0 {
                 return Err(CaptureError::Limit);
             }
+
             let _clock = clock.enter();
             let status = match trap.turn(&mut guest, left.min(SLICE)) {
                 ControlFlow::Break(cpu) => break cpu,
                 ControlFlow::Continue(status) => status,
             };
+
             match status {
                 RunStatus::BudgetExhausted => {}
                 RunStatus::Complete(status) => {
                     let end = end(&status, &console)?;
                     let text = String::from_utf8_lossy(&end.stderr).into_owned();
+
                     return Err(CaptureError::Ended(format!("{} {text}", end.status)));
                 }
                 RunStatus::Blocked if waited < patience => {
@@ -164,10 +187,12 @@ impl Capture {
                 RunStatus::Cancelled => unreachable!("nothing cancels a turn"),
             }
         };
+
         let instructions = executed();
         trap.set(&mut guest, false);
         guest.state.config.slice_insns = SLICE;
         let image = image(guest.space())?;
+
         Ok(Capture {
             program_sha256,
             process: guest,
@@ -501,15 +526,16 @@ mod tests {
             exec: true,
         };
         image.map_zero(ENTRY, 3 * PAGE as u64, all);
+
         for (at, bytes) in code {
             image.write(*at, bytes.as_ref()).unwrap();
         }
+
         let file = format!("devirt-capture-{}-{name}-{at:x}", std::process::id());
-        let path = std::env::temp_dir().join(file);
-        std::fs::write(&path, to_elf(&image, ENTRY)).unwrap();
-        let capture = Capture::patient(&path, Vec::new(), at, 10 * SLICE, patience);
-        std::fs::remove_file(&path).unwrap();
-        capture
+        let program = Path::new(&file);
+        let bytes = to_elf(&image, ENTRY);
+
+        Capture::patient(program, bytes, Vec::new(), at, 10 * SLICE, patience)
     }
 
     /// Calls 0x401010 three times, which calls 0x401000. They add 2 and 5 to
