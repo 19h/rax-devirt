@@ -1,5 +1,5 @@
-//! A report is a heading, a few measurements and tables. Keep command
-//! semantics here so the terminal and HTML renderers agree.
+//! Keep the program, its measurements and the evidence tables in sync
+//! between the terminal and the offline report.
 
 mod program;
 
@@ -14,6 +14,7 @@ pub(super) struct View {
     pub note: String,
     pub stats: Vec<(&'static str, String)>,
     pub sections: Vec<Section>,
+    pub flow: Value,
     pub sources: Vec<(String, String)>,
     pub seed: Option<Seed>,
     pub row_limit: Option<usize>,

@@ -278,7 +278,7 @@ impl Program {
         }
     }
 
-    fn validate(&self, values: &[u64]) -> Result<(), EvalError> {
+    pub(super) fn validate(&self, values: &[u64]) -> Result<(), EvalError> {
         if values.len() != self.inputs.len() {
             return Err(EvalError::Count {
                 expected: self.inputs.len(),
@@ -359,7 +359,12 @@ impl Expression {
         slots.into_iter().take(count)
     }
 
-    fn evaluate(self, frame: &[u64], values: &[u64], tables: &Tables) -> Result<u64, EvalError> {
+    pub(super) fn evaluate(
+        self,
+        frame: &[u64],
+        values: &[u64],
+        tables: &Tables,
+    ) -> Result<u64, EvalError> {
         let at = |slot: Slot| values[slot as usize];
 
         let result = match self {

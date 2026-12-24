@@ -14,7 +14,7 @@ pub(super) enum Format {
     /// Text at a terminal, JSON when redirected.
     #[default]
     Auto,
-    /// Tables with named output words.
+    /// Human-readable report, with control flow for recovered programs.
     Text,
     /// Indented JSON for scripts.
     Json,
@@ -33,6 +33,8 @@ Start here
   devirt list
   devirt inspect <FIXTURE>
   devirt run <FIXTURE> -s <NAME=VALUE>
+  devirt run <FIXTURE> --flow
+  devirt run <FIXTURE> --cfg
   devirt run <FIXTURE> --format html
   devirt run <FIXTURE> --source
   devirt run <IMAGE> --start <ADDRESS> --stop <ADDRESS> --output <NAME=REG>
@@ -72,9 +74,10 @@ impl Cli {
 pub(super) enum Command {
     /// Devirtualize a region and check the recovered program against RAX.
     ///
-    /// Use --source for standalone code, or --format html to try inputs and
-    /// review the computation offline. Each --case and --check starts from the
-    /// seed prepared with --set.
+    /// The terminal shows recovered pseudocode. Use --flow for plain code,
+    /// --cfg for a graph, --source for an executable module or --format html
+    /// to explore the program offline. Each --case and --check starts from
+    /// the seed prepared with --set.
     #[command(visible_alias = "devirtualize")]
     Run(Box<Run>),
     /// List fixtures and check their manifests and binaries.
@@ -194,17 +197,40 @@ pub(super) enum Language {
 #[command(mut_arg("set", |argument| argument
     .help("Apply NAME=NUMBER or NAME=@FILE to the seed, in argument order")))]
 #[command(mut_arg("limit", |argument| argument.value_parser(clap::value_parser!(u64).range(1..))))]
+#[command(group(ArgGroup::new("export")
+    .args(["flow", "cfg", "guest_cfg", "trace", "source"])
+    .conflicts_with_all(["format", "full"])))]
 pub(super) struct Run {
     #[command(flatten)]
     pub program: Program,
+    /// Emit only pseudocode. For oversized programs, list observed guest blocks.
+    #[arg(long, visible_alias = "pseudocode")]
+    pub flow: bool,
+    /// Emit the control-flow graph as DOT. Oversized programs use the guest graph.
+    #[arg(long)]
+    pub cfg: bool,
+    /// Emit the x86-64 blocks and edges executed by the seed as Graphviz DOT.
+    #[arg(long)]
+    pub guest_cfg: bool,
+    /// Follow the seed through the pseudocode. Keep the first 4096 steps by
+    /// default. Use --trace=N for a different display limit.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "4096",
+        require_equals = true,
+        value_name = "N",
+        value_parser = positive,
+    )]
+    pub trace: Option<usize>,
     /// Emit a standalone module to stdout after all checks pass.
-    #[arg(long, conflicts_with = "format")]
+    #[arg(long)]
     pub source: bool,
     /// Output language for --source. Defaults to Rust.
     #[arg(long, value_enum, requires = "source")]
     pub language: Option<Language>,
-    /// Show every row in text reports, including large word and guard tables.
-    #[arg(long, conflicts_with = "source")]
+    /// Include the transfer tables, setup and all rows in text reports.
+    #[arg(long)]
     pub full: bool,
     /// Cover an additional input. Repeat for more runs.
     #[arg(long = "case", value_name = "NAME=VALUE,...", value_parser = case)]
@@ -212,6 +238,10 @@ pub(super) struct Run {
     /// Verify a held-out input without extending coverage. Repeatable.
     #[arg(long = "check", value_name = "NAME=VALUE,...", value_parser = case)]
     pub checks: Vec<Case>,
+    /// Check every one-bit change of WORD from the seed, low bit first.
+    /// Runs after --check, even outside declared ranges. Repeat for more words.
+    #[arg(long, value_name = "WORD")]
+    pub check_bits: Vec<String>,
     /// Declare an inclusive input range for exploration. Guards still apply at runtime.
     #[arg(long = "range", value_name = "WORD=MIN..=MAX", value_parser = range)]
     pub ranges: Vec<(String, RangeInclusive<u64>)>,

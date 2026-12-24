@@ -112,7 +112,7 @@ impl Capture {
 
     /// Start a Linux ELF already in memory, with the same limits as
     /// [`Self::new`]. The last component of `program` supplies the guest
-    /// executable name and argv[0]. The host path is never opened.
+    /// executable name and `argv[0]`. The host path is never opened.
     pub fn from_bytes(
         program: &Path,
         bytes: Vec<u8>,

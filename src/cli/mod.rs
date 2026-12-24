@@ -63,10 +63,8 @@ fn write_report(
     format: Format,
     color: bool,
 ) -> io::Result<()> {
-    if let Command::Run(options) = command
-        && options.source
-    {
-        return workflow::source(out, report);
+    if matches!(command, Command::Run(_)) && report.is_string() {
+        return workflow::write_export(out, report);
     }
 
     match format {

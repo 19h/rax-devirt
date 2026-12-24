@@ -6,11 +6,23 @@ use serde_json::Value;
 
 pub(super) fn build(view: &mut View, report: &Value, full: bool) {
     let size = &report["size"];
-    view.kind = "Recovered program";
-    view.stat("Paths", count(&size["paths"]));
-    view.stat("Operations", count(&size["operations"]));
-    view.stat("Table reads", count(&size["lookups"]));
-    view.stat("Guards", count(&size["guards"]));
+    view.flow = report["flow"].clone();
+    let observed = view.flow["kind"] == "observed";
+    view.kind = if observed {
+        "Observed guest control flow"
+    } else {
+        "Recovered control flow"
+    };
+
+    let detailed = full || report["source"].is_string();
+
+    if detailed {
+        view.stat("Transfers", count(&size["paths"]));
+        view.stat("Operations", count(&size["operations"]));
+        view.stat("Table reads", count(&size["lookups"]));
+        view.stat("Guards", count(&size["guards"]));
+    }
+
     view.stat("Verified runs", count(&report["verified_runs"]));
 
     let coverage = match report["coverage"].as_str() {
@@ -18,12 +30,34 @@ pub(super) fn build(view: &mut View, report: &Value, full: bool) {
         Some("declared_ranges") => "Transitions cover the declared input ranges.",
         _ => "Inputs outside the recovered paths are rejected.",
     };
-    view.note = format!(
-        "{} {coverage} Every output matched RAX on the listed runs.",
-        display(&report["reason"])
-    );
+    view.note = if detailed || report["coverage"] == "guarded" {
+        format!(
+            "{} {coverage} Every output matched RAX on the listed runs.",
+            display(&report["reason"])
+        )
+    } else {
+        format!("{coverage} All listed outputs matched RAX.")
+    };
+
+    let assumptions = items(&report["transfers"]).any(|transfer| {
+        transfer["assumptions"]
+            .as_object()
+            .is_some_and(|values| !values.is_empty())
+    });
+
+    if assumptions && !detailed {
+        view.note.push_str(" See --full for machine assumptions.");
+    }
+
+    if observed {
+        view.note.insert_str(
+            0,
+            "The program exceeds the structuring budget. Guest edges describe the seed only. ",
+        );
+    }
 
     if let (Some(rust), Some(script)) = (report["source"].as_str(), report["javascript"].as_str()) {
+        view.flow["guard_sites"] = guard_sites(report);
         view.sources.push(("recovered.rs".into(), rust.into()));
         view.sources.push(("recovered.mjs".into(), script.into()));
         view.seed = Some(Seed {
@@ -36,8 +70,29 @@ pub(super) fn build(view: &mut View, report: &Value, full: bool) {
     }
 
     observations(view, report);
-    transfers(view, report);
-    region(view, report);
+
+    if detailed {
+        transfers(view, report);
+        region(view, report);
+    }
+}
+
+fn guard_sites(report: &Value) -> Value {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut sites = BTreeMap::<String, BTreeSet<String>>::new();
+
+    for transfer in items(&report["transfers"]) {
+        for guard in items(&transfer["guards"]) {
+            if guard["reason"] == "Branch" || guard["reason"] == "Target" {
+                let address = display(&guard["pc"]);
+                let names = items(&guard["dependencies"]).map(display);
+                sites.entry(address).or_default().extend(names);
+            }
+        }
+    }
+
+    serde_json::json!(sites)
 }
 
 fn region(view: &mut View, report: &Value) {
@@ -153,6 +208,28 @@ fn observations(view: &mut View, report: &Value) {
 
     let compact = view.row_limit.is_some();
 
+    if items(&report["checks"]).count() > 1 {
+        view.table(
+            "Single-input checks",
+            [
+                "Varied input",
+                "Checks",
+                "Outputs changed",
+                "Changed at least once",
+            ],
+            items(&report["effects"]).map(|effect| {
+                let changed: Vec<_> = items(&effect["outputs"]).map(display).collect();
+
+                [
+                    display(&effect["input"]),
+                    count(&effect["checks"]),
+                    changed.len().to_string(),
+                    summarize(changed, compact),
+                ]
+            }),
+        );
+    }
+
     for (title, key) in [("Additional cases", "cases"), ("Held-out checks", "checks")] {
         view.table(
             title,
@@ -165,6 +242,10 @@ fn observations(view: &mut View, report: &Value) {
                 ]
             }),
         );
+    }
+
+    if compact {
+        return;
     }
 
     view.table(

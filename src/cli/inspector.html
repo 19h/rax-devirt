@@ -1,0 +1,31 @@
+<section id="inspector" aria-labelledby="trace-title" hidden>
+  <div class="bench-heading">
+    <h3 id="trace-title" tabindex="-1">Trace <code id="trace-word"></code></h3>
+    <div class="trace-tools">
+      <button type="button" id="trace-back">Back</button>
+      <button type="button" id="trace-return">Result</button>
+      <button type="button" id="trace-close">Close</button>
+    </div>
+  </div>
+  <div id="trace-status" role="status"></div>
+  <div id="trace-detail" hidden>
+    <div class="trace-graph">
+      <div class="trace-root">
+        <span id="trace-slot"></span>
+        <strong id="trace-operation"></strong>
+        <code id="trace-value"></code>
+      </div>
+      <span class="trace-direction" aria-hidden="true">←</span>
+      <div id="trace-operands"></div>
+    </div>
+    <div class="trace-tools">
+      <span id="trace-position"></span>
+      <select id="trace-guards" aria-label="Inspect a guard"></select>
+      <form id="trace-jump">
+        <label for="trace-target">Slot</label>
+        <input id="trace-target" spellcheck="false" autocomplete="off" placeholder="v0">
+        <button type="submit">Go</button>
+      </form>
+    </div>
+  </div>
+</section>

@@ -18,7 +18,8 @@ pub(super) fn render(
     <h2 id="try-title">Try inputs</h2>
     <span id="bench-state" role="status">Checking the seed…</span>
   </div>
-  <p>Use decimal or 0x-prefixed values. Predictions run locally and leave the checked report unchanged.</p>
+  <p>Enter decimal or 0x-prefixed values. Select an output to follow its calculation.
+    Predictions run locally.</p>
   <form id="evaluator">
     <div class="bench-grid">
       <section>
@@ -73,12 +74,14 @@ pub(super) fn render(
       <span id="bench-message" aria-live="polite"></span>
     </div>
   </form>
+  {}
 </section>
 <section class="library" aria-label="Recovered source">
   <div class="library-tools">
     <h2>Standalone modules</h2>
     <div id="downloads"></div>
-  </div>"#
+  </div>"#,
+        include_str!("../inspector.html")
     )?;
 
     for (name, source) in sources {

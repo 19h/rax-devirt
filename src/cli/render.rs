@@ -1,6 +1,8 @@
 //! Write a view to a terminal or a standalone document. All data from the
 //! fixture and the guest is text, including control characters in guest output.
 
+mod flow;
+mod guest;
 mod workbench;
 
 use super::view::{Section, View};
@@ -113,36 +115,84 @@ pub(super) fn text(out: &mut impl Write, view: &View, color: bool) -> io::Result
         view.kind,
         clean(&view.title)
     )?;
-    let stats: Vec<_> = view
-        .stats
-        .iter()
-        .map(|(key, value)| format!("{key} {}", clean(value)))
-        .collect();
-    let mut used = 0;
-    for stat in stats {
-        if used > 0 && used + 3 + stat.len() > width {
-            writeln!(out)?;
-            used = 0;
-        }
-        if used > 0 {
-            write!(out, "   ")?;
-            used += 3;
-        }
-        write!(out, "{stat}")?;
-        used += stat.len();
+
+    let observed = view.flow["kind"] == "observed";
+    let preview = observed && view.row_limit.is_some();
+    let field = if preview { "preview" } else { "code" };
+
+    if let Some(code) = view.flow[field].as_str() {
+        flow::text(out, code, color)?;
     }
-    if used > 0 {
-        writeln!(out)?;
-    }
+
+    let stats = view.stats.iter().map(|(key, value)| (*key, clean(value)));
+    row(out, stats, width, false)?;
+
     if !view.note.is_empty() {
         for line in wrap(&clean(&view.note), width) {
             writeln!(out, "{line}")?;
         }
     }
+
     for section in &view.sections {
         writeln!(out, "\n{accent}{}{end}", clean(&section.title))?;
         table(out, section, width, color, view.row_limit)?;
     }
+
+    if view.row_limit.is_some() {
+        let mut options = if observed {
+            vec![("--flow", "guest blocks")]
+        } else {
+            vec![("--flow", "code"), ("--trace", "steps")]
+        };
+        options.extend([
+            ("--cfg", "Graphviz"),
+            ("--format html", "explorer"),
+            ("--full", "details"),
+        ]);
+        writeln!(out)?;
+        row(out, options, width, color)?;
+    }
+
+    Ok(())
+}
+
+/// Keep each label with its description when wrapping. ANSI escapes
+/// contribute no width to the rendered row.
+fn row<'a, S: AsRef<str>>(
+    out: &mut impl Write,
+    entries: impl IntoIterator<Item = (&'a str, S)>,
+    width: usize,
+    color: bool,
+) -> io::Result<()> {
+    let (start, end) = if color {
+        ("\x1b[1;36m", "\x1b[0m")
+    } else {
+        ("", "")
+    };
+    let mut used = 0;
+
+    for (name, value) in entries {
+        let value = value.as_ref();
+        let size = name.chars().count() + 1 + value.chars().count();
+
+        if used > 0 && used + 3 + size > width {
+            writeln!(out)?;
+            used = 0;
+        }
+
+        if used > 0 {
+            write!(out, "   ")?;
+            used += 3;
+        }
+
+        write!(out, "{start}{name}{end} {value}")?;
+        used += size;
+    }
+
+    if used > 0 {
+        writeln!(out)?;
+    }
+
     Ok(())
 }
 
@@ -162,6 +212,12 @@ pub(super) fn html(out: &mut impl Write, v: &View) -> io::Result<()> {
 
     if v.seed.is_some() {
         css.push_str(include_str!("workbench.css"));
+        css.push_str(include_str!("inspector.css"));
+    }
+
+    if !v.flow.is_null() {
+        css.push_str(include_str!("flow.css"));
+        css.push_str(include_str!("guest.css"));
     }
 
     write!(
@@ -176,6 +232,16 @@ pub(super) fn html(out: &mut impl Write, v: &View) -> io::Result<()> {
 <span>{kind}</span></header><h1>{title}</h1>"##,
         css
     )?;
+    let structured = v.flow["kind"] == "structured";
+
+    if let Some(seed) = &v.seed {
+        if structured {
+            flow::html(out, &v.flow, seed)?;
+        }
+
+        guest::html(out, &v.flow, structured)?;
+    }
+
     if !v.note.is_empty() {
         write!(out, "<p>{}</p>", escape(&v.note))?;
     }
@@ -229,7 +295,14 @@ pub(super) fn html(out: &mut impl Write, v: &View) -> io::Result<()> {
         }
         write!(out, "</tbody></table></div></details>")?;
     }
+    if structured {
+        writeln!(out, "<script>{}</script>", include_str!("diagram.js"))?;
+        writeln!(out, "<script>{}</script>", include_str!("flow.js"))?;
+    }
+
     if v.seed.is_some() {
+        writeln!(out, "<script>{}</script>", include_str!("guest.js"))?;
+        writeln!(out, "<script>{}</script>", include_str!("inspector.js"))?;
         writeln!(out, "<script>{}</script>", include_str!("workbench.js"))?;
     }
 

@@ -46,6 +46,8 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `divide` | Recognises a multiplication by a reciprocal as a division, with an integer proof. |
 | `formula` | One run with all inputs as variables, table loads kept as lookups and short branches merged, and what it assumes. Tests the result against RAX on other inputs and asks z3 about each assumption. |
 | [`devirtualize`](src/devirtualize.rs) | Chooses a strategy, joins checked paths, lowers live values and checks the resulting program against fresh replays. The owned [program](src/devirtualize/program.rs) supplies evaluation, inspection and [standalone exports](src/devirtualize/source.rs). |
+| [`devirtualize::flow`](src/devirtualize/flow.rs) | Reconstructs and executes structured statements, builds a graph and links basic blocks to lines and branch counts. |
+| [`devirtualize::flow::guest`](src/devirtualize/flow/guest.rs) | Records the seed's x86-64 control flow during checked replay. |
 | `detect` | Finds the primitives and dispatchers of an engine from such a run, by how its calls behave. |
 | `show` | Terms as text. |
 | `capture` | Runs a whole Linux program in RAX up to an address and writes its memory and registers as a fixture. |
@@ -171,12 +173,23 @@ there are none. So the paths describe every run, not only the ones made.
 **Recovery.** [`devirtualize`](src/devirtualize.rs) receives a prepared fixture
 and options. It validates widths, initial register copies, search ranges and
 additional input vectors. Selection in automatic mode uses the symbolic
-decisions, periodicity, input ranges and table reads of the seed. It can keep
-a checked path if exploration exceeds its budget or encounters an unsupported
+decisions, periodicity, input ranges and table reads of the seed. For a path
+that still has guards, small table address ranges can make exhaustive search
+worth trying. The product of address spans estimates the cost. Large tables
+stay symbolic. This estimate proves no coverage. The search can keep a
+checked path if exploration exceeds its budget or encounters an unsupported
 alternative. An execution disagreement or invalid term audit is fatal.
 An explicit strategy bypasses automatic selection. Only a case may extend
 the program. Checks are held out. Every requested output word must agree with
 a new concrete replay, including when a complete model was found.
+
+**Verification.** The [checker](src/devirtualize/checks.rs) verifies the
+seed first, then cases, explicit checks and single-bit checks. Parallel
+replay preserves this order for both observations and failures. Bit checks
+toggle one bit of one seed word at a time, low bit first, regardless of
+search ranges. `Recovery::effects` groups only held-out checks with exactly
+one changed input word. Each group reports the union of observed output
+changes. These measurements do not simplify expressions or discharge guards.
 
 **Joined paths.** The [schedule](src/devirtualize/join/schedule.rs) uses a
 reference order of decisions and recent instruction and data addresses to
@@ -184,9 +197,8 @@ choose where to attempt a join. The [reference search](src/devirtualize/join/sch
 tries declared upper bounds and a populated input. If a word tested on
 entry and again later has no upper bound, the search can double that word
 while doing so adds decisions and the trace reaches the stop. The schedule
-reserves part of the
-decision budget for remaining sites so a detour through a loop cannot
-consume all the work. The order influences cost and coverage only.
+reserves part of the budget for remaining sites so a detour through a loop
+cannot consume all the work. The order influences cost and coverage only.
 
 Re-execution locates the common suffix before the decision. At a shared
 instruction boundary the [frame](src/devirtualize/join/frame.rs) preserves
@@ -196,6 +208,13 @@ evaluated in the graph and drives a checked execution. At each split a
 reachable input must take a recovered edge. Otherwise the program rejects
 it. A reported joined step is based on the longest predecessor at each join,
 so it can exceed the instruction count of the seed.
+
+For a [multiway decision](src/devirtualize/join/branches.rs) the search
+requests a witness outside the union of the recovered edges. The first
+two outcomes cost one decision together, then each additional outcome
+costs one more. A failed witness search leaves a guard. Automatic mode
+can also exclude an edge where the guest stops or reaches an unsupported
+instruction. Strict joined recovery reports the underlying error.
 
 If the decision budget runs out after an exit, automatic mode keeps the
 finished transfers. Each queued state contributes a guard rejecting its
@@ -225,6 +244,58 @@ other access may touch the page, including any access from a loop head.
 All page words are potential state at the head and must be dead there.
 The interval is a runtime guard. Ordinary `model::recover` never opts in.
 
+**Reconstructed control flow.** The [builder](src/devirtualize/flow/build.rs)
+imports each transfer into a shared value graph. An input slot is local to
+its block. Ordered tests preserve first-match dispatch, table reads retain
+their evaluation order and parallel assignments preserve the incoming
+frame. The [loop pass](src/devirtualize/flow/build/loops.rs) removes invariant
+parameters only with a unique entry and unchanged back edges. A counted
+loop needs an invariant bound, a unit step, an initial value and evidence
+that the comparison has the required signedness and cannot wrap. Other
+loops keep explicit tests. [Facts](src/devirtualize/flow/facts.rs) used
+to simplify code follow from dominating predicates. Declared search ranges
+alone never license deleting a guard.
+
+A join can replace decisions with nested value selections. The
+[assignment pass](src/devirtualize/flow/assignments.rs) groups writes by
+condition and names shared expressions. It processes sequential bindings
+iteratively, reserving the nesting limit for their bodies. [Selections
+inside calculations and guards](src/devirtualize/flow/assignments/choices.rs)
+become branches followed by their common consumer. A selection copies an
+already zero-extended word, so reads of the same alternatives can share a
+test even when their widths differ. Explicit truncations stay in place.
+Adjacent [equality tests](src/devirtualize/flow/intervals.rs) can form
+one unsigned interval only for the same word and with no gap.
+
+A sequence of equality tests can
+select successive partial results. The [repetition pass](src/devirtualize/flow/repeat.rs)
+infers one joint update and its indexed input columns. It substitutes
+the proposed initial state and expands the update for **every** row.
+Each original expression must match in the shared graph. Failure leaves
+the selections in place. Input names affect presentation only.
+
+The [printer](src/devirtualize/flow/print.rs) and [graph](src/devirtualize/flow/graph.rs)
+consume the same statements. The [evaluator](src/devirtualize/flow/execute.rs)
+executes these statements separately from transfer selection. It keeps
+the original budget charges and records both outcomes of each test.
+The [cursor](src/devirtualize/flow/trace.rs) must find the expected node
+and traverse the selected edge at every step. Only the displayed prefix
+is bounded. A checked flow compares every returned word with the RAX-checked
+observations for the seed, cases and checks. This tests the reconstruction
+on those inputs. It does not prove a unique source program or imply that
+each printed branch corresponds to a machine branch.
+
+**Observed guest control flow.** The [recorder](src/devirtualize/flow/guest/record.rs)
+observes checked instructions during the seed replay. A site is keyed by
+its PC and actual instruction bytes. A successor comes from the next
+observed site or the exclusive stop. After replay the recorder splits
+blocks at every jump target and join, including late back edges. It
+combines only consecutive instructions with an unambiguous successor and
+predecessor. Identical conditional destinations convey no direction.
+Additional runs never contribute edges. A failed comparison or final
+audit discards the graph. The offline viewer keeps this evidence separate
+from the structured graph and its run selector.
+
 **Portable evaluation.** A [lowering pass](src/devirtualize/lower.rs)
 walks the live graph in topological order. Only initial table bytes in the
 union of bounded lookup regions are copied. Positions and operation widths
@@ -235,6 +306,17 @@ of word operations with encoded operand positions. No guest instruction
 decoder, solver or executable is required at evaluation time. The offline
 report tests the exported evaluator on the seed in a worker before enabling
 interactive predictions.
+
+**Tracing values.** The [ES module](src/devirtualize/source/runtime.js)
+records the selected path and incoming frame of each transfer on request.
+The [trace](src/devirtualize/source/trace.js) caches a bounded window of
+frames and can repeat a prefix to recover an older frame. It indexes one
+selected transfer at a time, retaining its slot values separately from
+evaluation scratch space. The same decoder supplies operand indices for
+both operations and the trace. Parameter links use the previous transfer's
+result slots in parallel assignment order. A slot number is local to its
+transfer. The [inspector](src/cli/inspector.js) invalidates pending requests
+on input edits and checks the selected output before displaying its sources.
 
 **Trails.** A trail holds the decisions of one run and a formula for each output.
 The formulas hold for every input for which all decisions fall the same way.
@@ -345,6 +427,14 @@ question must not depend on the machine.
 - Joined exploration and merged short branches are bounded. Symbolic table
   computations can remain large and guarded. An uncovered input has no
   predicted result even if the seed and every check passed.
+- [Structuring](src/devirtualize/flow/build.rs) currently supports an entry
+  and at most one loop head, 64 routes per block, 256 guards per route,
+  16,384 operation slots in total and expression depth at most 384. These
+  are presentation limits. Larger programs retain their executable
+  transfers. The CLI shows the seed's observed guest graph in that case.
+  Within a structured representation, the assignment scheduler limits
+  expansion to 2,048 groups per batch and 64 nested levels. A value
+  selection can remain a `select` when this budget runs out.
 - Not translated: VEX, EVEX and XOP, x87, string instructions, CMPXCHG and other
   atomic read-modify-write operations, SHLD and SHRD on 16 bits in memory with a
   count that may exceed 16, near branches with 66h, MOVSXD without REX.W.
@@ -403,9 +493,11 @@ ptrace, takes 20 seconds, and depends on the processor. `NATIVE_SEED` and
 | `tests/native.rs` (ignored by default) | Translations against the processor |
 | `tests/replay.rs` | Recorded instruction counts and results of six fixtures, and planted faults |
 | [`tests/interface.rs`](tests/interface.rs) | Replay API, input validation, catalog failures, CLI streams, output formats, capture destination checks, short names and ordered overrides |
-| [`tests/workflow.rs`](tests/workflow.rs) | Piped synthetic ELF, PE and flat programs without a catalog, Linux startup from memory, ordered checks, precise words, HTML escaping, rejected arguments and clean standalone output |
+| [`tests/workflow.rs`](tests/workflow.rs) | Piped synthetic ELF, PE and flat programs without a catalog, Linux startup from memory, ordered bit checks, observed changes, case failures, precise words, HTML escaping, rejected arguments and clean standalone output |
 | [`devirtualize::tests`](src/devirtualize/tests.rs) | Joined state and guards, early validation, address bounds and aliases, alternate loop discovery, tables, held-out checks and compilation of the exported Rust module |
-| [`devirtualize::tests::export`](src/devirtualize/tests/export.rs) | Standalone evaluator checks on loops, lookup data, rejected inputs and boundary cases of each word operation. The JavaScript check needs Node.js and is ignored by default |
+| [`devirtualize::flow::tests`](src/devirtualize/flow/tests.rs) | Indexed updates and rejected near-matches, guard scope, loop budgets, source lines, branch counts and detection of a wrong graph edge |
+| [`devirtualize::flow::guest::tests`](src/devirtualize/flow/guest.rs) | Late block splits, calls, returns, identical destinations, repeated versions and separation of seed and checks |
+| [`devirtualize::tests::export`](src/devirtualize/tests/export.rs) | Standalone evaluator checks on loops, lookup data, rejected inputs and boundary cases of each word operation. The [JavaScript tests](src/devirtualize/tests/javascript.mjs) compare trace links with the original Rust graph and revisit evicted frames. They need Node.js and are ignored by default |
 | `tests/recover.rs` | Fibonacci and factorial for every input, with altered specifications that must fail and counterexamples that are replayed in RAX |
 | `tests/pairs.rs` | Random pairs of instructions, where the second uses what the first one wrote |
 | `tests/checkout.rs` | The order program in three fixtures: 30 orders, 84 predicted fields of held-out orders, the same formulas and decisions in all builds, both sides of every decision, the credit rule with 39 probes, slices, and altered formulas that must fail |

@@ -170,11 +170,12 @@ function makeTransfer(route, lookup) {
   const guards = route.guards.map(([slot, value]) => [slot, BigInt(value)]);
   const cost = BigInt(route.cost);
   let stream;
-  let values;
+  let scratch;
 
-  return function transfer(frame) {
+  return function transfer(frame, inspection) {
     stream ??= unpack(route.code, route.bytes);
-    values ??= new BigUint64Array(route.size);
+    scratch ??= new BigUint64Array(route.size);
+    const values = inspection?.values ?? scratch;
     const previous = new Float64Array(operations.length * 3);
     let cursor = 0;
 
@@ -224,7 +225,12 @@ function makeTransfer(route, lookup) {
       const first = opcode * 3;
 
       if (operation === 'Input') {
-        values[slot] = frame[index()];
+        const parameter = index();
+        values[slot] = frame[parameter];
+
+        if (inspection) {
+          inspection.parameter(slot, parameter);
+        }
       } else if (operation === 'Constant') {
         values[slot] = constant();
       } else if (operation.length === 1) {
@@ -233,6 +239,10 @@ function makeTransfer(route, lookup) {
         values[slot] = operation(operand(first), operand(first + 1));
       } else {
         values[slot] = operation(operand(first), operand(first + 1), operand(first + 2));
+      }
+
+      if (inspection) {
+        inspection.record(slot, opcode, operation, previous);
       }
     }
 
@@ -281,20 +291,25 @@ function createProgram(schema, plan) {
     Object.freeze({ block, path, name, value: BigInt(value) })
   ));
 
-  function evaluate(input) {
+  function argumentsFor(input) {
     if (!Array.isArray(input) || input.length !== inputs.length) {
       throw new RangeError('Expected ' + inputs.length + ' input words');
     }
 
-    let frame = inputs.map((word, i) => inputWord(input[i], word));
+    return inputs.map((word, i) => inputWord(input[i], word));
+  }
+
+  function execute(frame, visit) {
     let remaining = limit;
     let block = 0;
 
     for (;;) {
+      const routes = blocks[block];
+      let path = 0;
       let selected;
 
-      for (const transfer of blocks[block]) {
-        selected = transfer(frame);
+      for (; path < routes.length; path++) {
+        selected = routes[path](frame);
 
         if (selected) {
           break;
@@ -311,6 +326,10 @@ function createProgram(schema, plan) {
         throw new RangeError('Loop instruction budget exceeded');
       }
 
+      if (visit && !visit(block, path, frame)) {
+        return;
+      }
+
       if (selected.target === null) {
         return selected.results;
       }
@@ -318,6 +337,14 @@ function createProgram(schema, plan) {
       frame = selected.results;
       block = selected.target;
     }
+  }
+
+  function evaluate(input) {
+    return execute(argumentsFor(input));
+  }
+
+  function trace(input) {
+    return createTrace(argumentsFor(input), execute, blocks, plan);
   }
 
   function evaluateNamed(input) {
@@ -344,6 +371,7 @@ function createProgram(schema, plan) {
     coverage: schema.coverage,
     assumptions: Object.freeze(assumptions),
     evaluate,
-    evaluateNamed
+    evaluateNamed,
+    trace
   };
 }

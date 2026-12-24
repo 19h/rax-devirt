@@ -38,6 +38,40 @@ fn loop_fixture() -> Fixture {
 }
 
 #[test]
+fn the_structured_view_agrees_on_branches_loops_tables_and_access_guards() {
+    let partial = Options {
+        limits: model::Options {
+            paths: 2,
+            ..model::Options::default()
+        },
+        policy: Policy::default(),
+        ..Options::default()
+    };
+    let cases = [
+        (conditional(), Options::default()),
+        (conditional(), separate_paths()),
+        (loop_fixture(), Options::default()),
+        (table(), Options::default()),
+        (thresholds(1), partial),
+        (indirect_store(), Options::default()),
+    ];
+
+    for (index, (fixture, options)) in cases.iter().enumerate() {
+        let recovery = devirtualize(fixture, options).unwrap();
+        let program = recovery.program;
+        let flow = program.control_flow().unwrap();
+        let boundaries = [DATA - 1, DATA, DATA + PAGE as u64 - 1, 1 << 63, u64::MAX];
+
+        for value in (0..256).chain(boundaries) {
+            let expected = program.evaluate(&[value]).ok();
+            let actual = flow.execute(&[value]).ok().map(|run| run.outputs);
+
+            assert_eq!(actual, expected, "program {index}, input {value:#x}");
+        }
+    }
+}
+
+#[test]
 fn the_merged_program_survives_renaming_and_dropping_the_fixture() {
     let mut fixture = conditional();
     fixture.manifest.name = "arbitrary identity".into();
@@ -171,6 +205,30 @@ fn the_loop_has_a_budget_and_reuses_state() {
     assert_eq!(program.evaluate(&[0]).unwrap(), [1]);
     assert_eq!(program.evaluate(&[5]).unwrap(), [3]);
     assert_eq!(program.evaluate(&[u64::MAX]), Err(EvalError::Limit(50)));
+
+    let flow = program.control_flow().unwrap();
+    let limit = flow::FlowError::Evaluation(EvalError::Limit(50));
+
+    assert_eq!(flow.execute(&[u64::MAX]), Err(limit));
+}
+
+#[test]
+fn checking_the_structured_view_compares_every_observation() {
+    let options = Options {
+        cases: vec![vec![3]],
+        checks: vec![vec![7], vec![1]],
+        ..Options::default()
+    };
+    let mut recovery = devirtualize(&loop_fixture(), &options).unwrap();
+    let checked = recovery.checked_flow().unwrap().unwrap();
+
+    assert_eq!(checked.counts.len(), 4);
+    assert_ne!(checked.counts[0], checked.counts[3]);
+
+    recovery.checks[1].outputs[0] ^= 1;
+    let mismatch = recovery.checked_flow();
+
+    assert!(matches!(mismatch, Err(Error::Mismatch { index: 3, .. })));
 }
 
 #[test]
@@ -289,6 +347,7 @@ fn all_destinations_of_an_indirect_jump_can_reach_a_join() {
     let program = recovery.program;
 
     assert_eq!(program.coverage(), Coverage::AllWords);
+    assert_eq!(program.size().guards, 0);
 
     for index in 0..=255 {
         let expected = u64::from(values[index & 3]);
@@ -301,6 +360,48 @@ fn all_destinations_of_an_indirect_jump_can_reach_a_join() {
     let strict = devirtualize(&fixture, &options);
 
     assert!(matches!(strict, Err(Error::DecisionLimit(1))));
+}
+
+#[test]
+fn a_trap_excludes_its_own_branch_and_leaves_valid_siblings_available() {
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0x48, 0x85, 0xff, // test rdi, rdi
+        0x74, 11, // je end
+        0x83, 0xc0, 42, // add eax, 42
+        0x48, 0x83, 0xff, 2, // cmp rdi, 2
+        0x72, 2, // jb end
+        0x0f, 0x0b, // ud2
+        0x90,
+    ];
+    let fixture = program(&code, 0);
+    let mut options = Options {
+        policy: Policy::default(),
+        checks: vec![vec![1]],
+        ..Options::default()
+    };
+    let recovery = devirtualize(&fixture, &options).unwrap();
+    let program = recovery.program;
+
+    assert_eq!(program.coverage(), Coverage::Guarded);
+    assert_eq!(program.evaluate(&[0]).unwrap(), [0]);
+    assert_eq!(program.evaluate(&[1]).unwrap(), [42]);
+
+    for rejected in [2, 31, u64::MAX] {
+        let value = program.evaluate(&[rejected]);
+
+        assert!(matches!(value, Err(EvalError::OutsideCoverage { .. })));
+    }
+
+    options.strategy = Strategy::Join;
+    let Err(Error::Analysis(error)) = devirtualize(&fixture, &options) else {
+        panic!("strict recovery should report the failed segment");
+    };
+
+    assert!(matches!(
+        error,
+        ModelError::Segment(SegmentError::Failure(_))
+    ));
 }
 
 #[test]

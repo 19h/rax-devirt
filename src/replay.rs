@@ -3,8 +3,9 @@
 use crate::exec::ExecError;
 use crate::fixture::Fixture;
 use crate::lockstep::{Failure, Lockstep};
-use crate::machine::InputError;
+use crate::machine::{InputError, Machine};
 use crate::mem::Denied;
+use crate::micro::Micro;
 use crate::show;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -75,6 +76,16 @@ pub enum ReplayError {
 /// RAX at every step. An error never returns a partial report. The fixture
 /// stays reusable for other runs.
 pub fn replay(fixture: &Fixture, options: &ReplayOptions) -> Result<ReplayReport, ReplayError> {
+    watch(fixture, options, |_, _| {})
+}
+
+/// Keep observers behind the same execution, final memory comparison and
+/// audit as an ordinary replay. Callers discard their records on error.
+pub(crate) fn watch(
+    fixture: &Fixture,
+    options: &ReplayOptions,
+    observer: impl FnMut(&Micro, &Machine),
+) -> Result<ReplayReport, ReplayError> {
     let mut seen = BTreeSet::new();
     let mut inputs = Vec::new();
     for name in &options.unknown {
@@ -95,7 +106,7 @@ pub fn replay(fixture: &Fixture, options: &ReplayOptions) -> Result<ReplayReport
     }
     let stop = fixture.manifest.stop;
     let begun = Instant::now();
-    if !lockstep.run(stop, options.limit)? {
+    if !lockstep.run_and_watch(stop, options.limit, observer)? {
         return Err(ReplayError::Limit {
             limit: options.limit,
             pc: lockstep.machine.cpu.pc,

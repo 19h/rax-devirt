@@ -44,6 +44,39 @@ fn module(out: &mut String, name: &str, program: &Program, cases: &[&[u64]]) {
     out.push_str("    }\n}\n");
 }
 
+/// Build the expected edges directly from the Rust graph, independently
+/// of the operand compression and the JavaScript interpreter.
+fn trace_links(program: &Program) -> serde_json::Value {
+    let mut blocks = Vec::new();
+
+    for block in program.blocks() {
+        let mut paths = Vec::new();
+
+        for route in &block.routes {
+            let mut sources = Vec::new();
+
+            for operation in &route.code {
+                let operands: Vec<_> = operation.operands().collect();
+                let source = match operation {
+                    Expression::Input(index) => serde_json::json!(index),
+                    _ => serde_json::json!(operands),
+                };
+                sources.push(source);
+            }
+
+            paths.push(serde_json::json!({
+                "parameters": block.parameters,
+                "sources": sources,
+                "results": route.results,
+            }));
+        }
+
+        blocks.push(paths);
+    }
+
+    serde_json::json!(blocks)
+}
+
 fn check_javascript(program: &Program, cases: &[&[u64]]) {
     let strings = |words: &[u64]| words.iter().map(u64::to_string).collect::<Vec<_>>();
     let mut tests = Vec::new();
@@ -56,33 +89,9 @@ fn check_javascript(program: &Program, cases: &[&[u64]]) {
     let mut source = program.javascript_source();
     let tests = serde_json::to_string(&tests).unwrap();
     writeln!(source, "\nconst tests = {tests};").unwrap();
-    source.push_str(
-        r#"
-import assert from 'node:assert/strict';
-
-for (const [words, reference] of tests) {
-  if (!reference) {
-    assert.throws(() => evaluate(words), RangeError);
-    continue;
-  }
-
-  const expected = reference.map(BigInt);
-  assert.deepEqual(evaluate(words), expected);
-
-  const pairs = inputs.map(({ name }, i) => [name, BigInt(words[i])]);
-  const result = evaluateNamed(Object.fromEntries(pairs.reverse()));
-  assert.deepEqual(outputs.map(({ name }) => result[name]), expected);
-}
-
-const rest = inputs.slice(1).map(() => 0n);
-
-for (const invalid of [-1, 2 ** 53, 1n << 64n, '', null, {}, '1.2']) {
-  assert.throws(() => evaluate([invalid, ...rest]), RangeError);
-}
-
-assert.throws(() => evaluateNamed({}), RangeError);
-"#,
-    );
+    let blocks = trace_links(program);
+    writeln!(source, "const links = {blocks};").unwrap();
+    source.push_str(include_str!("javascript.mjs"));
 
     let mut child = Command::new("node")
         .arg("--input-type=module")
@@ -114,6 +123,19 @@ fn standalone_javascript_agrees_on_words_loops_guards_and_lookups() {
     check_javascript(&repeated.program, words);
     check_javascript(&large_program(), words);
     check_javascript(&word_program(), BOUNDARIES);
+
+    // Exercise step lookup on both sides of the trace's frame cache.
+    let code = [
+        0x31, 0xc0, // xor eax, eax
+        0x48, 0xff, 0xc0, // inc rax
+        0x48, 0xff, 0xcf, // dec rdi
+        0x75, 0xf8, // jne loop
+        0x90,
+    ];
+    let countdown = crate::model::tests::program(&code, 7);
+    let recovered = devirtualize(&countdown, &Options::default()).unwrap();
+
+    check_javascript(&recovered.program, &[&[4102]]);
 }
 
 fn compile_and_run(source: &str) {
@@ -289,6 +311,27 @@ const BOUNDARIES: &[&[u64]] = &[
     &[0x8000_0000_0000_0001, 63, 7],
     &[u64::MAX, u64::MAX, u64::MAX],
 ];
+
+#[test]
+fn structured_execution_agrees_on_every_intermediate_word() {
+    let program = word_program();
+    let flow = program.control_flow().unwrap();
+
+    for &inputs in BOUNDARIES {
+        let expected = program.evaluate(inputs).unwrap();
+        let execution = flow.execute(inputs).unwrap();
+
+        assert_eq!(execution.outputs, expected, "{inputs:x?}");
+    }
+}
+
+#[test]
+fn deep_expressions_stay_executable_outside_the_structuring_budget() {
+    let program = large_program();
+
+    assert!(program.control_flow().is_none());
+    assert!(program.evaluate(&[0]).is_ok());
+}
 
 #[test]
 fn standalone_rust_agrees_on_direct_loop_guarded_and_packed_paths() {

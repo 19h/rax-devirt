@@ -5,6 +5,8 @@
 //! model. Otherwise the program retains explicit guards on the lifted paths.
 //! Every requested run is compared with a fresh concrete replay.
 
+mod checks;
+pub mod flow;
 mod join;
 mod listing;
 mod lower;
@@ -15,17 +17,18 @@ mod tables;
 #[cfg(test)]
 mod tests;
 
+pub use checks::Effect;
+pub use flow::ControlFlow;
 pub use listing::{Assignment, Decision, Transfer};
 pub use program::{Block, Coverage, EvalError, Expression, Guard, Program, Route, Size, Slot};
 
-use crate::explore::in_parallel;
 use crate::fixture::{Manifest, Place, Word};
 use crate::formula::{self, Formula};
 use crate::machine::{Policy, Why, register_input};
 use crate::model::{self, ModelError};
 use crate::segment::SegmentError;
 use crate::term::{Node, TermId};
-use crate::{Fixture, ReplayError, ReplayOptions, replay};
+use crate::{Fixture, ReplayError};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
@@ -61,6 +64,9 @@ pub struct Options {
     pub cases: Vec<Vec<u64>>,
     /// Held-out inputs to check. These never influence the recovered code.
     pub checks: Vec<Vec<u64>>,
+    /// Also check each single-bit change of these input words from the
+    /// seed, in request order and low bit first. Ranges do not filter them.
+    pub check_bits: Vec<String>,
 }
 
 impl Default for Options {
@@ -76,6 +82,7 @@ impl Default for Options {
             ranges: BTreeMap::new(),
             cases: Vec::new(),
             checks: Vec::new(),
+            check_bits: Vec::new(),
         }
     }
 }
@@ -96,6 +103,7 @@ pub struct Recovery {
     pub reason: String,
     pub sample: Observation,
     pub cases: Vec<Observation>,
+    /// Explicit checks followed by the requested bit flips.
     pub checks: Vec<Observation>,
 }
 
@@ -108,10 +116,23 @@ pub enum Error {
     Input { index: usize, message: String },
     #[error(transparent)]
     Analysis(#[from] ModelError),
+    #[error("could not recover case {index}: {source}")]
+    Case { index: usize, source: Box<Error> },
     #[error("input {index}: {source}")]
     Replay { index: usize, source: ReplayError },
     #[error("input {index}: {source}")]
     Evaluation { index: usize, source: EvalError },
+    #[error("input {index}, reconstructed control flow: {source}")]
+    ControlFlow {
+        index: usize,
+        source: flow::FlowError,
+    },
+    #[error("changing bit {bit} of {word:?} failed: {source}")]
+    BitCheck {
+        word: String,
+        bit: u8,
+        source: Box<Error>,
+    },
     #[error("input {index}: recovered {actual} output words, expected {expected}")]
     OutputCount {
         index: usize,
@@ -140,23 +161,23 @@ pub enum Error {
 /// Lift a fixture and check the resulting program on the seed, all additional
 /// cases and all held-out checks. A failed check never yields an artifact.
 pub fn devirtualize(fixture: &Fixture, options: &Options) -> Result<Recovery, Error> {
+    recover_with(fixture, options, |program| program.check(fixture, 0))
+}
+
+fn recover_with(
+    fixture: &Fixture,
+    options: &Options,
+    check_seed: impl FnOnce(&Program) -> Result<Observation, Error>,
+) -> Result<Recovery, Error> {
     let schema = options.validate(fixture)?;
     let (mut program, strategy, reason) = options.recover(fixture, &schema)?;
     program.inputs = schema;
-    let mut prepared = fixture.clone();
 
-    for inputs in &options.cases {
-        if strategy != Strategy::Complete
-            && let Err(EvalError::OutsideCoverage { .. }) = program.evaluate(inputs)
-        {
-            prepared.set_values(inputs);
-            let formula = options.lift(&prepared)?;
-
-            program.extend(&formula)?;
-        }
+    if strategy != Strategy::Complete {
+        options.cover_cases(fixture, &mut program)?;
     }
 
-    let sample = program.check(fixture, 0)?;
+    let sample = check_seed(&program)?;
     let mut cases = program.verify_inputs(fixture, options)?;
     let checks = cases.split_off(options.cases.len());
 
@@ -171,6 +192,29 @@ pub fn devirtualize(fixture: &Fixture, options: &Options) -> Result<Recovery, Er
 }
 
 impl Options {
+    /// Only requested cases can add a path. Keep the case number on
+    /// analysis failures as well as on failures during the final replay.
+    fn cover_cases(&self, fixture: &Fixture, program: &mut Program) -> Result<(), Error> {
+        let mut prepared = fixture.clone();
+
+        for (index, inputs) in self.cases.iter().enumerate() {
+            let Err(EvalError::OutsideCoverage { .. }) = program.evaluate(inputs) else {
+                continue;
+            };
+
+            prepared.set_values(inputs);
+
+            self.lift(&prepared)
+                .and_then(|formula| program.extend(&formula))
+                .map_err(|source| Error::Case {
+                    index: index + 1,
+                    source: Box::new(source),
+                })?;
+        }
+
+        Ok(())
+    }
+
     fn validate(&self, fixture: &Fixture) -> Result<Vec<Word>, Error> {
         let solver = self.limits.solver;
 
@@ -242,6 +286,12 @@ impl Options {
             word.max = *range.end();
         }
 
+        for name in &self.check_bits {
+            if !schema.iter().any(|word| &word.name == name) {
+                return Err(Error::Options(format!("no input word named {name:?}")));
+            }
+        }
+
         Ok(schema)
     }
 
@@ -281,7 +331,7 @@ impl Options {
                 Err(Error::Analysis(error)) if can_retain_path(&error) => {
                     format!("Kept the recorded path. Further exploration stopped because {error}.")
                 }
-                Err(error @ (Error::DecisionLimit(_) | Error::External(_))) => {
+                Err(error @ (Error::DecisionLimit(_) | Error::External(_) | Error::NoExit)) => {
                     format!("Kept the recorded path because {error}.")
                 }
                 Err(error) => return Err(error),
@@ -455,71 +505,5 @@ fn can_retain_path(error: &ModelError) -> bool {
         | ModelError::Segment(SegmentError::NoEnd(_)) => true,
         ModelError::Segment(SegmentError::Failure(failure)) => failure.what.is_about_the_program(),
         _ => false,
-    }
-}
-
-impl Program {
-    fn verify_inputs(
-        &self,
-        fixture: &Fixture,
-        options: &Options,
-    ) -> Result<Vec<Observation>, Error> {
-        let inputs: Vec<_> = options
-            .cases
-            .iter()
-            .chain(&options.checks)
-            .enumerate()
-            .collect();
-        let parallelism = std::thread::available_parallelism().map_or(1, usize::from);
-        let workers = options.threads.min(parallelism);
-        let observations = in_parallel(workers, &inputs, |&(position, words)| {
-            let mut prepared = fixture.clone();
-            prepared.set_values(words);
-
-            self.check(&prepared, position + 1)
-        });
-
-        observations.into_iter().collect()
-    }
-
-    fn check(&self, fixture: &Fixture, index: usize) -> Result<Observation, Error> {
-        let inputs = fixture.values();
-        let outputs = self
-            .evaluate(&inputs)
-            .map_err(|source| Error::Evaluation { index, source })?;
-
-        if outputs.len() != self.outputs.len() {
-            return Err(Error::OutputCount {
-                index,
-                expected: self.outputs.len(),
-                actual: outputs.len(),
-            });
-        }
-
-        let options = ReplayOptions {
-            limit: self.limit,
-            ..ReplayOptions::default()
-        };
-        let observed =
-            replay(fixture, &options).map_err(|source| Error::Replay { index, source })?;
-
-        for (word, &actual) in self.outputs.iter().zip(&outputs) {
-            let expected = observed.words[&word.name];
-
-            if actual != expected {
-                return Err(Error::Mismatch {
-                    index,
-                    name: word.name.clone(),
-                    actual,
-                    expected,
-                });
-            }
-        }
-
-        Ok(Observation {
-            inputs,
-            outputs,
-            instructions: observed.instructions,
-        })
     }
 }

@@ -4,7 +4,7 @@ Recover a reusable program from an x86-64 region and check its outputs against
 RAX. Give `devirt run` an image and a description of the region, or use an
 existing manifest. The captured checkout below ships with its input and image.
 
-[One command](#recover-a-program-in-one-command) · [Commands](#commands) · [Rust API](#rust-api) · [Integration](#integration) · [Design](DESIGN.md)
+[One command](#recover-a-program-in-one-command) · [Control flow](#read-the-control-flow) · [Commands](#commands) · [Rust API](#rust-api) · [Integration](#integration) · [Design](DESIGN.md)
 
 ## First run
 
@@ -20,13 +20,24 @@ export PATH="$PWD/target/fast:$PATH"
 devirt run checkout-capture --check credit=0 --format html > report.html
 ```
 
-Open `report.html` locally. Look at `due` in the output table. The captured
-order uses 1,200 in credit and owes 8,165. Setting credit to zero leaves
-9,365 due. The command verified both runs in RAX. Select a checked run in
-the Inputs menu, edit a field and choose **Evaluate**. The report marks
+Open `report.html` locally. Start with **Pseudocode**. Find the item loop,
+then follow the branches that set freight and apply credit. Switch to
+**Graph** to see where the paths meet. Choose a checked run under **Trace**
+and step through it. The order uses 1,200 in credit and owes 8,165.
+Setting credit to zero leaves 9,365 due. The command verified both runs in RAX.
+
+To try a different value, select a checked run in the **Inputs** menu,
+edit a field and choose **Evaluate**. The report marks
 manual results as predictions and can filter a long result list to changed
 words. Both source downloads and the evaluator work offline. New predictions
 in the page do not launch RAX.
+
+Select an **output name** to follow its calculation. The trace shows the
+operation, its value and each operand. Choose an operand to follow it, even
+when it comes from the previous loop iteration. **Back** retraces your
+steps. **Result** returns to the output. To investigate a condition, choose
+**Inspect a guard** or enter a slot such as `v8` in the current transfer.
+Editing an input closes the trace until you evaluate again.
 
 ## Recover a program in one command
 
@@ -47,11 +58,53 @@ Use the **same command** with one of these output options.
 
 | Add | Result |
 |---|---|
-| `--format html` | A self-contained, interactive report. Redirect stdout to an HTML file |
+| `--flow` | Just the pseudocode, suitable for reading or piping |
+| `--cfg` | The recovered control-flow graph in Graphviz DOT. Pipe it to `dot -Tsvg` for an SVG |
+| `--trace` | Follow the seed line by line with actual values. Use `--trace=N` to change the 4,096-step display limit |
+| `--guest-cfg` | Graphviz DOT for the actual x86-64 blocks and edges visited by the seed |
+| `--format html` | A self-contained report with code, an interactive graph, checked traces and a guest block explorer |
 | `--source` | A standalone Rust module. Redirect stdout to a `.rs` file |
 | `--source --language js` | A standalone ES module. Redirect stdout to a `.mjs` file |
-| `--format compact` | One JSON record with word schemas, sample values, guards, dependencies, sizes, cases and checks |
-| `--format text --full` | The complete tables in the terminal. The default text view limits large tables |
+| `--format compact` | One JSON record with control flow, word schemas, sample values, guards, dependencies, sizes, cases, checks and observed changes |
+| `--format text --full` | The code followed by all transfers, guards, machine assumptions and setup |
+
+### Read the control flow
+
+On a terminal, `run` starts with the recovered algorithm. A pipe or file
+receives JSON by default. Choose `--flow` to send just the code through a
+pipe or `--format text` to keep the code and the verification summary.
+
+- **Branches** show choices that affect the result. A `require` rejects
+  inputs outside the recovered paths. A missing table entry or exhausted
+  execution budget can also stop evaluation.
+- **Loops** use an exclusive upper bound in `first..end`. The notation
+  `low..=high` includes both endpoints. A tuple assignment reads every
+  expression on the right before updating any name on the left.
+- **Values** are fixed-width words with wrapping arithmetic. For example,
+  `u61(x)` takes the low 61 bits and `i32(x)` interprets the low 32 bits
+  as signed. A return tuple follows the output declaration order.
+- **Names and structure** are inferred from the computation. A branch
+  can represent a value selection and a loop can summarize repeated
+  updates. The original source spelling and instruction layout are unknown.
+
+In HTML, click a block to jump to its lines. **All paths** shows the
+recovered graph. Choosing a run highlights the edges it took, including
+loop counts. The slider follows the displayed trace in either direction.
+The report keeps up to 4,096 steps per run, sharing a 65,536-step limit
+across runs. Counts and output checks include the entire execution.
+
+**Guest blocks** follows the x86-64 execution of the seed. Search for a
+block or address, filter to control guard sites and follow predecessors
+and successors. Each edge carries its observed count. A missing edge may
+run on another input. This graph can include interpreter dispatch, calls
+and returns that disappear from the recovered algorithm.
+
+For a computation beyond the [structuring budget](DESIGN.md#known-limits),
+the terminal labels a preview **Observed guest control flow**. This applies
+to the large isolated PE round above. Here `--flow` lists all observed
+blocks, `--cfg` gives the guest graph and `--trace` reports that structured
+stepping is unavailable. The checked program and both source exports remain
+available.
 
 ### Point the tool at another image
 
@@ -99,6 +152,22 @@ A **check** never participates in recovery. A mismatch or uncovered check
 fails the command before any source or report is emitted. Use
 `--range 'WORD=MIN..=MAX'` for known inclusive bounds. Ranges guide search,
 and runtime guards still apply outside them.
+
+To see which outputs change when you vary one input, add `--check-bits WORD`.
+Each check flips **one bit of the original seed**, starting at the low bit.
+Repeat the option for more words. The bit checks run after explicit checks
+and include values outside declared ranges. A failure identifies the word
+and bit and stops the export.
+
+```sh
+devirt run engine-round -s a4=74060131 -s a5=1628757079 --check-bits a4 --check-bits a5
+```
+
+For this seed the 32 flips of `a4` changed 30 object words, the 32 flips of
+`a5` changed seven, and five appear in both groups. The report's **Single-input
+checks** table groups held-out runs that differ from the seed in exactly one
+word. JSON calls this list `effects`. It includes ordinary checks too. An
+unchanged output could still depend on that word for another input.
 
 | `coverage` | Meaning under the supplied initial state and reported machine assumptions |
 |---|---|
@@ -180,8 +249,8 @@ devirt replay factorial -s n=5 --format text > result.txt
 
 | Format | Behavior |
 |---|---|
-| `auto` | Readable tables on a terminal and indented JSON when piped or redirected |
-| `text` | Tables with named output words. Set `NO_COLOR` to disable ANSI styling |
+| `auto` | Human-readable terminal output and indented JSON when piped or redirected |
+| `text` | Control flow for `run` and tables of results. Set `NO_COLOR` to disable ANSI styling |
 | `html` | One standalone file with searchable tables and collapsible sections. No server, network or build step |
 | `json` | The original indented JSON report, including raw output places |
 | `compact` | One JSON line, useful for subprocesses and logs |
@@ -192,6 +261,15 @@ byte patches before input overrides. The `inputs` and `outputs` arrays give
 the actual seed values. The vectors in `cases` and `checks` follow that same
 order. `startup` includes the original executable and stdin hashes for a
 fresh capture. Consider the contents of a report before sharing it.
+
+For a structured `run`, `flow.kind` is `structured`. `flow.code` and
+`flow.graph.nodes` describe the same program. Node zero is the entry.
+Each ordinary node has a one-based `line` and a line count. Edges carry
+a zero-based `target` and an `outcome` of true, false or null. Use
+`flow.counts[run][node.decision]` for the pair of false and true counts
+at a test. Runs are ordered by seed, cases, then checks. For an observed
+graph, `flow.kind` is `observed` and `flow.graph.blocks` gives the seed's
+actual blocks, visits and outgoing edges. A null destination is the stop.
 
 Replay preserves the existing `outputs` encoding. An eight-byte place is a
 little-endian unsigned integer. Other sizes are hexadecimal bytes in memory
@@ -233,6 +311,8 @@ fn recover(path: &Path) -> Result<Program, Box<dyn Error>> {
 
 `program.inputs()` and `program.outputs()` define positional order.
 `evaluate_named(&[(&str, u64)])` accepts all inputs once in any order.
+Set `Options::check_bits` to a list of input word names for one-bit checks.
+Call `recovery.effects()` to inspect observed changes in declaration order.
 `listing()` exposes transfers, `size()` gives counts, and `coverage()`
 gives the transition guarantee. To implement a backend, iterate `blocks()`
 and `tables()`. Each route's `code` is in dependency order. A slot in the
@@ -243,6 +323,22 @@ inputs, uncovered paths, missing table entries and exhausted budgets.
 For Linux startup, [`Capture::from_bytes`](src/capture.rs) accepts the
 guest executable name, ELF bytes, guest stdin, entry address and startup
 instruction limit. It returns the registers and memory at the entry.
+
+### Control flow in Rust
+
+`recovery.checked_flow()?` returns `Some(checked)` when the structured
+program agrees with every verified run. A mismatch is an error. Use
+`recovery.traced_flow(seed_steps, other_steps)?` to request trace prefixes.
+The [flow API](src/devirtualize/flow.rs) exposes `checked.flow.pseudocode()`,
+`checked.flow.graph().dot()` and `checked.flow.execute(&inputs)`. If you
+only have a `Program`, `program.control_flow()` builds the same representation
+without running checks. Both constructors return `None` if the program
+cannot be structured.
+
+To record a guest graph in the verification replay, call
+[`guest::recover`](src/devirtualize/flow/guest.rs) with `Capture::Always`
+or `Capture::WhenLarge`. The result pairs a `Recovery` with an optional
+graph. `guest::observe(&fixture, limit)` collects the graph on its own.
 
 ### Checked replay
 
@@ -280,7 +376,27 @@ module needs the guest, RAX, Z3 or the crate at runtime.
 | Export | Interface |
 |---|---|
 | Rust | `INPUTS`, `OUTPUTS`, `INPUT_RANGES`, `COVERAGE`, `INSTRUCTION_LIMIT`, `ASSUMPTIONS`. Call `evaluate(&[u64])` or `evaluate_named(&[(&str, u64)])`. A rejected run returns `None` |
-| JavaScript | `inputs`, `outputs`, `coverage`, `limit`, `assumptions`. Call `evaluate(array)` or `evaluateNamed(object)`. Use BigInt or exact decimal or hex strings for large inputs. Results are BigInt values. Rejected runs throw `RangeError` |
+| JavaScript | `inputs`, `outputs`, `coverage`, `limit`, `assumptions`. Call `evaluate(array)`, `evaluateNamed(object)` or `trace(array)`. Use BigInt or exact decimal or hex strings for large inputs. Results are BigInt values. Rejected runs throw `RangeError` |
+
+### Following a value in JavaScript
+
+The ES module exports the same [trace](src/devirtualize/source/trace.js)
+that powers the HTML report. `trace(input)` runs the recovered computation
+under its normal guards and instruction limit. Its `values` are the final
+output words and its `length` counts transfers. Indices in the API start at
+zero. The page numbers transfers from one.
+
+| Method | Result |
+|---|---|
+| `output(index)` | The operation that supplied this output |
+| `at(turn, slot)` | An operation, its arguments, exact value and operand references. Follow a reference with `at(ref.turn, ref.slot)` |
+| `transfer(turn)` | Block, selected path, slot count, result slots and guard slots with their expected values |
+
+Each `turn` is one visit to a recovered block. A loop can visit a block
+many times. A parameter's source points into the preceding transfer.
+An input or a constant has no source. A conditional selection exposes
+both alternatives, including the unused value. Intermediate values come
+from the recovered evaluator. The independent replays check final outputs.
 
 ### Linking the recovery library
 

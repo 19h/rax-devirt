@@ -7,10 +7,11 @@ use crate::fixture::hex;
 use serde_json::{Value, json};
 
 impl Program {
-    /// An ES module exposing `evaluate` and `evaluateNamed`. Use BigInt,
+    /// An ES module exposing `evaluate`, `evaluateNamed` and `trace`. Use BigInt,
     /// decimal or hexadecimal strings, or safe integers as arguments.
     /// Results are BigInt values. Invalid inputs, guard misses and loop
-    /// exhaustion throw RangeError.
+    /// exhaustion throw RangeError. A trace can follow individual result
+    /// slots across transfers using the same evaluator.
     pub fn javascript_source(&self) -> String {
         let mut blocks = Vec::new();
         let mut assumptions = Vec::new();
@@ -46,18 +47,25 @@ impl Program {
             "limit": self.limit().to_string(),
             "assumptions": assumptions,
         });
-        let plan = json!({ "blocks": blocks, "tables": tables });
+        let parameters: Vec<_> = self.blocks.iter().map(|block| &block.parameters).collect();
+        let plan = json!({
+            "blocks": blocks,
+            "parameters": parameters,
+            "tables": tables,
+        });
         let runtime = include_str!("runtime.js");
+        let trace = include_str!("trace.js");
 
         format!(
             r#"{runtime}
+{trace}
 const schema = {schema};
 
 // Packed data
 const plan = {plan};
 
 export const {{
-  inputs, outputs, coverage, limit, assumptions, evaluate, evaluateNamed
+  inputs, outputs, coverage, limit, assumptions, evaluate, evaluateNamed, trace
 }} = createProgram(schema, plan);
 "#
         )

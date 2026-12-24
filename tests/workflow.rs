@@ -182,6 +182,87 @@ fn direct_input_and_every_verification_keep_exact_words_and_order() {
 }
 
 #[test]
+fn bit_checks_are_ordered_and_distinguish_observed_changes_from_expressions() {
+    let code = [
+        0x48, 0x89, 0xf8, // mov rax, rdi
+        0x83, 0xe0, 1, // and eax, 1
+        0x90,
+    ];
+    let mut args = vec![
+        "--input",
+        "first=rdi:1",
+        "--input",
+        "second=rcx:1",
+        "--output",
+        "parity=rax",
+        "-s",
+        "first=2",
+        "--case",
+        "first=3",
+        "--check",
+        "first=2",
+        "--check",
+        "first=3,second=5",
+        "--check-bits",
+        "second",
+        "--check-bits",
+        "first",
+    ];
+    let response = region(&code, &args);
+
+    assert!(response.status.success(), "{response:?}");
+
+    let result: Value = serde_json::from_slice(&response.stdout).unwrap();
+    let effects = json!([
+        {"input": "first", "checks": 8, "outputs": ["parity"]},
+        {"input": "second", "checks": 8, "outputs": []}
+    ]);
+
+    assert_eq!(result["verified_runs"], 20);
+    assert_eq!(result["checks"][2]["inputs"], json!([2, 1]));
+    assert_eq!(result["checks"][9]["inputs"], json!([2, 128]));
+    assert_eq!(result["checks"][10]["inputs"], json!([3, 0]));
+    assert_eq!(result["checks"][17]["inputs"], json!([130, 0]));
+    assert_eq!(result["effects"], effects);
+
+    args.extend(["--format", "text"]);
+    let response = region(&code, &args);
+    let text = String::from_utf8(response.stdout).unwrap();
+
+    assert!(text.contains("Single-input checks"), "{text}");
+}
+
+#[test]
+fn a_bit_that_leaves_coverage_names_the_word_and_stops_the_export() {
+    let code = [
+        0x40, 0xf6, 0xc7, 0x80, // test dil, 128
+        0x74, 3, // je end
+        0x48, 0x89, 0xf8, // mov rax, rdi
+        0x90,
+    ];
+    let args = [
+        "--input",
+        "direction=rdi:1",
+        "--output",
+        "selected=rax",
+        "--strategy",
+        "guarded",
+        "--merge",
+        "0",
+        "--source",
+        "--check-bits",
+        "direction",
+    ];
+    let response = region(&code, &args);
+    let diagnostic = String::from_utf8(response.stderr).unwrap();
+
+    assert_eq!(response.status.code(), Some(1));
+    assert!(response.stdout.is_empty());
+    assert!(diagnostic.contains("direction"), "{diagnostic}");
+    assert!(diagnostic.contains("bit 7"), "{diagnostic}");
+}
+
+#[test]
 fn module_output_is_clean_and_the_local_report_escapes_guest_names() {
     let name = "</template><script>bad()</script>=@0x58000";
     let rust = sum(name, &["--source"]);
@@ -192,11 +273,176 @@ fn module_output_is_clean_and_the_local_report_escapes_guest_names() {
     assert!(rust.contains("pub fn evaluate_named("));
     assert!(javascript.contains("export const {"));
     assert!(javascript.contains("evaluateNamed"));
+    assert!(javascript.contains("function trace(input)"));
     assert!(html.contains("default-src 'none'"));
+    assert!(html.contains("id=\"control-flow\""));
+    assert!(html.contains("id=\"listing\""));
+    assert!(html.contains("id=\"diagram\""));
+    assert!(html.contains("id=\"flow-run\""));
     assert!(html.contains("id=\"workbench\""));
+    assert!(html.contains("id=\"inspector\""));
+    assert!(html.contains("id=\"trace-operands\""));
     assert!(html.contains("&lt;/template&gt;&lt;script&gt;bad()"));
     assert!(!html.contains("</template><script>bad()"));
     assert!(!html.contains("<script src"));
+}
+
+#[test]
+fn a_joined_decision_is_readable_in_text_code_graph_and_checked_runs() {
+    let code = [
+        0x48, 0x89, 0xf8, // mov rax, rdi
+        0x48, 0x83, 0xff, 9, // cmp rdi, 9
+        0x72, 5, // jb end
+        0xb8, 41, 0, 0, 0, // mov eax, 41
+        0x90,
+    ];
+    let run = |extra: &[&str]| {
+        let mut args = vec![
+            "--input",
+            "sample=rdi",
+            "--output",
+            "answer=rax",
+            "--set",
+            "sample=3",
+            "--check",
+            "sample=29",
+        ];
+        args.extend_from_slice(extra);
+        let response = region(&code, &args);
+
+        assert!(response.status.success(), "{response:?}");
+
+        String::from_utf8(response.stdout).unwrap()
+    };
+
+    let text = run(&["--format", "text"]);
+    let full = run(&["--format", "text", "--full"]);
+    let listing = run(&["--flow"]);
+    let graph = run(&["--cfg"]);
+    let guest = run(&["--guest-cfg"]);
+    let trace = run(&["--trace"]);
+    let limited = run(&["--trace=1"]);
+    let json: Value = serde_json::from_str(&run(&[])).unwrap();
+    let flow = &json["flow"];
+
+    assert!(text.contains("Recovered control flow"));
+    assert!(text.find("if ").unwrap() < text.find("Instructions").unwrap());
+    assert!(!text.contains("Block 0"));
+    assert!(full.contains("Block 0"));
+    assert!(listing.contains("if sample"), "{listing}");
+    assert!(listing.contains("return"), "{listing}");
+    assert!(!listing.contains("Instructions"));
+    assert!(graph.starts_with("digraph recovered"));
+    assert!(graph.contains("label=\"yes\""));
+    assert!(graph.contains("label=\"no\""));
+    assert!(guest.starts_with("digraph observed"));
+    assert!(guest.contains("taken · 1×"), "{guest}");
+    assert!(!guest.contains("fallthrough"), "{guest}");
+    assert!(trace.contains("if sample"), "{trace}");
+    assert!(trace.contains("return sample  →  3"), "{trace}");
+    assert!(limited.contains("more steps"), "{limited}");
+    assert!(!limited.contains("return sample"), "{limited}");
+    assert_eq!(flow["code"], listing);
+    assert_ne!(flow["counts"][0], flow["counts"][1]);
+    assert_eq!(json["checks"][0]["outputs"], json!([41]));
+}
+
+#[test]
+fn a_branch_before_a_shared_calculation_has_an_explicit_join() {
+    let bytes = [
+        0x48, 0x89, 0xf8, // mov rax, rdi
+        0x40, 0xf6, 0xc7, 1, // test dil, 1
+        0x74, 3, // jz multiply
+        0x48, 0x31, 0xf0, // xor rax, rsi
+        0x48, 0x6b, 0xc0, 5, // multiply: imul rax, rax, 5
+        0x90,
+    ];
+    let response = region(
+        &bytes,
+        &[
+            "--input",
+            "first=rdi",
+            "--input",
+            "second=rsi",
+            "--output",
+            "answer=rax",
+            "--set",
+            "first=5",
+            "--set",
+            "second=7",
+            "--check",
+            "first=4",
+        ],
+    );
+
+    assert!(response.status.success(), "{response:?}");
+
+    let result: Value = serde_json::from_slice(&response.stdout).unwrap();
+    let flow = &result["flow"];
+    let code = flow["code"].as_str().unwrap();
+    let nodes = flow["graph"]["nodes"].as_array().unwrap();
+    let branch = nodes.iter().find(|node| node["kind"] == "branch");
+
+    assert_eq!(result["outputs"][0]["value"], 10);
+    assert_eq!(result["checks"][0]["outputs"], json!([20]));
+    assert!(code.contains("if bit(first, 0)"), "{code}");
+    assert!(!code.contains("select("), "{code}");
+    assert_eq!(code.matches("* 5").count(), 1);
+    assert_eq!(flow["counts"], json!([[[0, 1]], [[1, 0]]]));
+
+    let paths = branch.unwrap()["edges"].as_array().unwrap();
+    let destination = |edge: &Value| {
+        let block = edge["target"].as_u64().unwrap() as usize;
+
+        nodes[block]["edges"][0]["target"].as_u64().unwrap() as usize
+    };
+    let join = destination(&paths[0]);
+
+    assert_eq!(destination(&paths[1]), join);
+    assert!(nodes[join]["label"].as_str().unwrap().contains("* 5"));
+}
+
+#[test]
+fn a_deep_transfer_exposes_only_the_observed_guest_graph() {
+    let mut code = vec![0x48, 0x89, 0xf8]; // mov rax, rdi
+
+    for k in 0..240 {
+        code.extend([0x48, 0x6b, 0xc0, 3]); // imul rax, rax, 3
+        code.extend([0x48, 0x83, 0xf0, k + 1]); // xor rax, imm8
+    }
+
+    code.push(0x90);
+    let run = |extra: &[&str]| {
+        let mut args = vec!["--input", "sample=rdi", "--output", "answer=rax"];
+        args.extend_from_slice(extra);
+
+        region(&code, &args)
+    };
+    let success = |extra: &[&str]| {
+        let output = run(extra);
+
+        assert!(output.status.success(), "{output:?}");
+
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let json: Value = serde_json::from_str(&success(&[])).unwrap();
+    let flow = &json["flow"];
+
+    assert_eq!(json["instructions"], 481);
+    assert_eq!(flow["kind"], "observed");
+    assert_eq!(flow["graph"]["instructions"], json["instructions"]);
+    assert_eq!(flow["graph"]["blocks"][0]["instructions"], 481);
+    assert_eq!(flow["code"], success(&["--flow"]));
+    assert_eq!(success(&["--cfg"]), success(&["--guest-cfg"]));
+
+    let html = success(&["--format", "html"]);
+    let trace = run(&["--trace"]);
+
+    assert!(html.contains("id=\"guest-flow\" open"));
+    assert!(!html.contains("id=\"control-flow\""));
+    assert!(!trace.status.success());
+    assert!(trace.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&trace.stderr).contains("structuring budget"));
 }
 
 #[test]
@@ -252,6 +498,40 @@ fn a_missed_holdout_rejects_the_export_before_writing_any_bytes() {
 }
 
 #[test]
+fn an_unsupported_extra_path_identifies_the_case_and_preserves_the_failure() {
+    let code = [
+        0x48, 0x83, 0xff, 2, // cmp rdi, 2
+        0x72, 2, // jb end
+        0x0f, 0x0b, // ud2
+        0x90,
+    ];
+    let args = [
+        "--input",
+        "index=rdi",
+        "--output",
+        "value=rax",
+        "--strategy",
+        "guarded",
+        "--merge",
+        "0",
+        "--case",
+        "index=1",
+        "--case",
+        "index=2",
+        "--source",
+    ];
+    let response = region(&code, &args);
+    let diagnostic = String::from_utf8(response.stderr).unwrap();
+    let address = format!("{:#x}", ADDRESS + 6);
+
+    assert_eq!(response.status.code(), Some(1));
+    assert!(response.stdout.is_empty());
+    assert!(diagnostic.contains("--case 2"), "{diagnostic}");
+    assert!(diagnostic.contains(&address), "{diagnostic}");
+    assert!(diagnostic.contains("Trap"), "{diagnostic}");
+}
+
+#[test]
 fn bad_combinations_and_budgets_fail_before_reading_any_image() {
     let cases: &[&[&str]] = &[
         &["--start", "0x20"],
@@ -263,6 +543,14 @@ fn bad_combinations_and_budgets_fail_before_reading_any_image() {
         &["--start", "0", "--stop", "4", "--output", "value=rax+rcx"],
         &["--start", "0", "--stop", "4", "--output", "value=rax:9"],
         &["--source", "--format", "json"],
+        &["--flow", "--format", "html"],
+        &["--flow", "--cfg"],
+        &["--flow", "--source"],
+        &["--cfg", "--full"],
+        &["--guest-cfg", "--cfg"],
+        &["--guest-cfg", "--source"],
+        &["--trace", "--full"],
+        &["--trace=0"],
         &["--language", "javascript"],
         &["--limit", "0"],
         &["--paths", "0"],
@@ -307,6 +595,7 @@ fn malformed_inputs_are_diagnosed_before_startup() {
         ("--set", "index=@Cargo.toml", "longer"),
         ("--case", "index=0x100", "--case 1"),
         ("--check", "index=256", "--check 1"),
+        ("--check-bits", "absent", "no input word"),
         ("--range", "index=2..=256", "8-bit range"),
         ("--range", "other=0..=1", "no input word"),
         ("--input", "copy=rdi", "an input twice"),

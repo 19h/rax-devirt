@@ -57,6 +57,30 @@
   let hexadecimal = false;
   let displayed = reference;
 
+  function format(value) {
+    return hexadecimal ? '0x' + value.toString(16) : value.toString();
+  }
+
+  function inputValues() {
+    return fields.map(field => field.value.trim());
+  }
+
+  function inspect(request) {
+    if (!worker) {
+      return;
+    }
+
+    if (!request) {
+      worker.postMessage({ release: true });
+
+      return;
+    }
+
+    worker.postMessage({ inspect: request, values: inputValues() });
+  }
+
+  const inspector = createInspector(panel, inspect, format);
+
   function state(label, detail, kind) {
     status.textContent = label;
     status.dataset.kind = kind;
@@ -90,7 +114,7 @@
 
         control.removeAttribute('aria-invalid');
         row.classList.toggle('edited', control.value !== control.defaultValue);
-        outputList.classList.add('previous');
+        invalidate();
         state('Edited', 'Evaluate to update the outputs.', 'edited');
       });
 
@@ -105,6 +129,15 @@
     outputList.classList.toggle('changes-only', enabled);
   }
 
+  function invalidate() {
+    inspector.close();
+    outputList.classList.add('previous');
+
+    for (const link of outputList.querySelectorAll('.trace-link')) {
+      link.disabled = true;
+    }
+  }
+
   function show(values) {
     displayed = values;
     outputList.classList.remove('previous');
@@ -113,10 +146,16 @@
 
     for (const [index, value] of values.entries()) {
       const row = document.createElement('div');
-      const name = document.createElement('span');
+      const name = document.createElement('button');
       const number = document.createElement('span');
-      name.textContent = outputs[index].name;
-      number.textContent = hexadecimal ? '0x' + value.toString(16) : value.toString();
+      const word = outputs[index].name;
+      name.type = 'button';
+      name.className = 'trace-link';
+      name.textContent = word;
+      name.setAttribute('aria-label', 'Trace ' + word);
+      name.setAttribute('aria-controls', 'inspector');
+      name.addEventListener('click', () => inspector.open(index, word, value));
+      number.textContent = format(value);
 
       if (value !== reference[index]) {
         changed++;
@@ -154,6 +193,7 @@
 
   function stop() {
     worker?.terminate();
+    worker = null;
 
     if (url) {
       URL.revokeObjectURL(url);
@@ -163,6 +203,7 @@
 
   function unavailable() {
     stop();
+    inspector.close();
     form.hidden = true;
     state('Evaluator unavailable · Use the report or downloads below', '', 'error');
   }
@@ -177,11 +218,18 @@
       return;
     }
 
+    if (data.inspect) {
+      inspector.receive(data.inspect);
+
+      return;
+    }
+
     busy(false);
 
     if (data.initial) {
       if (!matches(data.values, reference)) {
         unavailable();
+
         return;
       }
 
@@ -193,6 +241,7 @@
 
       show(reference);
       state('Checked seed', 'All outputs matched the recorded run.', 'verified');
+
       return;
     }
 
@@ -215,6 +264,7 @@
 
     if (recorded && !matches(data.values, words(recorded))) {
       unavailable();
+
       return;
     }
 
@@ -232,7 +282,43 @@
   // This function runs inside the exported module's worker. Both control
   // messages and results travel as data, including the BigInt words.
   function bridge() {
+    let history;
+
+    function inspect(request, values) {
+      const { id, index, turn, slot } = request;
+
+      try {
+        history ??= trace(values);
+        const node = turn === undefined ? history.output(index) : history.at(turn, slot);
+        const transfer = history.transfer(node.turn);
+
+        return {
+          id,
+          node,
+          count: history.length,
+          size: transfer.size,
+          conditions: transfer.guards,
+          value: history.values[index]
+        };
+      } catch (error) {
+        return { id, error: error.message };
+      }
+    }
+
     self.onmessage = ({ data }) => {
+      if (data.inspect) {
+        const result = inspect(data.inspect, data.values);
+        self.postMessage({ inspect: result });
+
+        return;
+      }
+
+      history = null;
+
+      if (data.release) {
+        return;
+      }
+
       const response = { initial: data.initial };
 
       try {
@@ -282,6 +368,7 @@
   }
 
   function restore() {
+    inspector.close();
     form.reset();
 
     for (const field of fields) {
@@ -329,7 +416,12 @@
     base.setAttribute('aria-pressed', String(hexadecimal));
     const previous = outputList.classList.contains('previous');
     show(displayed);
-    outputList.classList.toggle('previous', previous);
+
+    if (previous) {
+      invalidate();
+    } else {
+      inspector.render();
+    }
   });
 
   changes.addEventListener('click', () => {
@@ -338,9 +430,9 @@
 
   form.addEventListener('submit', event => {
     event.preventDefault();
-    const values = fields.map(field => field.value.trim());
+    const values = inputValues();
     busy(true);
-    outputList.classList.add('previous');
+    invalidate();
     state('Evaluating…', '', 'pending');
     worker.postMessage({ initial: false, values });
   });
