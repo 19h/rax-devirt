@@ -82,19 +82,34 @@ impl Image {
         }
     }
 
-    /// Map every page that `start .. start + len` touches, if RAX can map them
-    /// as well and there are not too many. Otherwise nothing is mapped, and the
-    /// error says why.
-    pub fn try_map_zero(&mut self, start: u64, len: u64, prot: Prot) -> Result<(), String> {
+    /// Validate a span before allocating either its pages or its word schema.
+    pub(crate) fn page_count(start: u64, len: u64) -> Result<u64, String> {
         let end = start.checked_add(len).filter(|&end| end <= USER_END);
         let Some(end) = end.filter(|_| len > 0) else {
             return Err(format!("{len:#x} bytes at {start:#x} are no user memory"));
         };
+
         let count = end.div_ceil(PAGE as u64) - start / PAGE as u64;
+
+        if count > MOST_PAGES {
+            return Err(format!("{len:#x} bytes at {start:#x} are too much memory"));
+        }
+
+        Ok(count)
+    }
+
+    /// Map every page that `start .. start + len` touches, if RAX can map them
+    /// as well and there are not too many. Otherwise nothing is mapped, and the
+    /// error says why.
+    pub fn try_map_zero(&mut self, start: u64, len: u64, prot: Prot) -> Result<(), String> {
+        let count = Self::page_count(start, len)?;
+
         if count + self.pages.len() as u64 > MOST_PAGES {
             return Err(format!("{len:#x} bytes at {start:#x} are too much memory"));
         }
+
         self.map_zero(start, len, prot);
+
         Ok(())
     }
 

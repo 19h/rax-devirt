@@ -23,11 +23,12 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 impl Command {
-    pub(super) fn run(&self, text: bool) -> Result<Value, Error> {
+    pub(super) fn run(&self, format: Format) -> Result<Value, Error> {
         match self {
+            Self::Run(options) => super::workflow::run(options, format),
             Self::List { directory } => catalog::list(directory.as_deref()),
             Self::Inspect(inputs) => inputs.inspect(),
-            Self::Replay(replay) => replay.run(text),
+            Self::Replay(replay) => replay.run(matches!(format, Format::Text | Format::Html)),
             Self::Recover(recover) => recover.run(),
             Self::Explore(explore) => explore.run(),
             Self::Formula(formula) => formula.run(),

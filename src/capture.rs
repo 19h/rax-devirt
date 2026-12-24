@@ -39,6 +39,7 @@ use rax::user::linux::signal::frame::FaultState;
 use rax::user::linux::{ExitStatus, LinuxConfig, LinuxProcess, RunStatus};
 use rax::user::mm::{AddressSpace, Perms};
 use rax::user::supplied_fs::Files;
+use sha2::{Digest, Sha256};
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +67,8 @@ pub struct Capture {
     process: LinuxProcess,
     clock: Arc<TimingContext>,
     console: CapturedConsole,
+    /// Hash of the original file handed to RAX, before startup.
+    pub program_sha256: String,
     pub cpu: Cpu,
     /// Everything that is mapped and can be read.
     pub image: Image,
@@ -114,6 +117,7 @@ impl Capture {
         let io = |e| CaptureError::Io(program.display().to_string(), e);
         let start = |e: &dyn std::fmt::Display| CaptureError::Start(e.to_string());
         let bytes = std::fs::read(program).map_err(io)?;
+        let program_sha256 = crate::fixture::hex(&Sha256::digest(&bytes));
         let name = program.file_name().unwrap_or_default().to_string_lossy();
         let path = format!("/{name}");
         let argv = vec![path.clone().into_bytes()];
@@ -165,6 +169,7 @@ impl Capture {
         guest.state.config.slice_insns = SLICE;
         let image = image(guest.space())?;
         Ok(Capture {
+            program_sha256,
             process: guest,
             clock,
             console,

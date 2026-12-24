@@ -208,8 +208,10 @@ fn a_place_that_changes_late() {
         fixture: program(&code, 14),
         head: None,
         path_steps: 1000,
+        window: None,
     };
-    let head = program.find_head(1000).unwrap().unwrap();
+    let head = program.find_head(1000, false).unwrap().unwrap();
+
     assert!(head.vars.contains(&Loc::Reg(Reg::RCX)));
     program.head = Some(head);
     let m = recover(&program.fixture, &quick()).unwrap();

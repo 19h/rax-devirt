@@ -1,7 +1,10 @@
 //! Parsing only. No manifest or binary is opened until clap accepts the command.
 
-use clap::{Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum, builder::PossibleValuesParser};
+use devirt::fixture::{Patch, Place, Region, hex};
+use devirt::micro::Reg;
 use devirt::{ReplayOptions, detect, formula, model, slice::Follow};
+use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
@@ -19,17 +22,18 @@ pub(super) enum Format {
     Html,
 }
 
-/// Trace x86-64 programs and check the results against RAX.
+/// Devirtualize x86-64 regions and check the results against RAX.
 #[derive(Parser)]
 #[command(
     version,
     after_help = "\
 Start here
   devirt list
-  devirt inspect checkout-capture
-  devirt replay checkout-capture -s credit=0
-  devirt slice checkout-capture --format html > slices.html
-  devirt replay factorial -s n=5 -u n --conditions 3 --format json
+  devirt inspect <FIXTURE>
+  devirt run <FIXTURE> -s <NAME=VALUE>
+  devirt run <FIXTURE> --format html
+  devirt run <FIXTURE> --source
+  devirt run <IMAGE> --start <ADDRESS> --stop <ADDRESS> --output <NAME=REG>
 
 Use a TOML path or a short name from ./fixtures (override with DEVIRT_FIXTURES).
 Run devirt <COMMAND> --help for details."
@@ -44,6 +48,13 @@ pub(super) struct Cli {
 
 #[derive(Subcommand)]
 pub(super) enum Command {
+    /// Devirtualize a region and check the recovered program against RAX.
+    ///
+    /// Use --source for standalone code, or --format html to try inputs and
+    /// review the computation offline. Each --case and --check starts from the
+    /// seed prepared with --set.
+    #[command(visible_alias = "devirtualize")]
+    Run(Box<Run>),
     /// List fixtures and check their manifests and binaries.
     List {
         /// Directory of TOML manifests. Defaults to DEVIRT_FIXTURES or ./fixtures.
@@ -125,6 +136,140 @@ pub(super) struct Program {
     /// Maximum number of executed instructions.
     #[arg(long, default_value_t = ReplayOptions::default().limit)]
     pub limit: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(super) enum Selection {
+    /// Choose from observed branches and table reads.
+    #[default]
+    Auto,
+    /// Require exhaustive path search at the entry and any recovered loop.
+    Complete,
+    /// Rejoin bounded alternatives at common instructions.
+    Join,
+    /// Retain the guards of the seed and additional paths.
+    Guarded,
+}
+
+#[derive(Clone)]
+pub(super) struct Case(pub Vec<(String, InputValue)>);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(super) enum Language {
+    /// A Rust module with no dependencies beyond the standard library.
+    #[default]
+    Rust,
+    /// An ES module using BigInt for exact guest arithmetic.
+    #[value(alias = "js")]
+    Javascript,
+}
+
+#[derive(Args)]
+#[command(mut_arg("manifest", |argument| argument
+    .value_name("TARGET")
+    .help("Fixture ID, TOML path, or x86-64 image with --start or --layout")))]
+#[command(mut_arg("set", |argument| argument
+    .help("Apply NAME=NUMBER or NAME=@FILE to the seed, in argument order")))]
+#[command(mut_arg("limit", |argument| argument.value_parser(clap::value_parser!(u64).range(1..))))]
+pub(super) struct Run {
+    #[command(flatten)]
+    pub program: Program,
+    /// Emit a standalone module to stdout after all checks pass.
+    #[arg(long, conflicts_with = "format")]
+    pub source: bool,
+    /// Output language for --source. Defaults to Rust.
+    #[arg(long, value_enum, requires = "source")]
+    pub language: Option<Language>,
+    /// Show every row in text reports, including large word and guard tables.
+    #[arg(long, conflicts_with = "source")]
+    pub full: bool,
+    /// Cover an additional input. Repeat for more runs.
+    #[arg(long = "case", value_name = "NAME=VALUE,...", value_parser = case)]
+    pub cases: Vec<Case>,
+    /// Verify a held-out input without extending coverage. Repeatable.
+    #[arg(long = "check", value_name = "NAME=VALUE,...", value_parser = case)]
+    pub checks: Vec<Case>,
+    /// Declare an inclusive input range for exploration. Guards still apply at runtime.
+    #[arg(long = "range", value_name = "WORD=MIN..=MAX", value_parser = range)]
+    pub ranges: Vec<(String, RangeInclusive<u64>)>,
+    /// Select a recovery strategy.
+    #[arg(long, value_enum, default_value_t)]
+    pub strategy: Selection,
+    /// Maximum paths per block in exhaustive search, or decisions to join.
+    #[arg(
+        long,
+        value_parser = positive,
+        default_value_t = devirt::devirtualize::Options::default().limits.paths,
+    )]
+    pub paths: usize,
+    /// Instruction budget per path during exhaustive search.
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u64).range(1..),
+        default_value_t = model::Options::default().path_steps,
+    )]
+    pub path_limit: u64,
+    /// Maximum concurrent workers for additional cases and checks.
+    #[arg(
+        long,
+        value_parser = positive,
+        default_value_t = devirt::devirtualize::Options::default().threads,
+    )]
+    pub threads: usize,
+    /// Maximum instructions in a block to merge. Zero disables merging.
+    #[arg(long, default_value_t = formula::Options::default().policy.merge)]
+    pub merge: usize,
+    #[command(flatten)]
+    pub region: Direct,
+}
+
+#[derive(Args)]
+#[command(group(ArgGroup::new("region").args(["start", "layout"])))]
+#[command(next_help_heading = "Direct x86-64 input")]
+pub(super) struct Direct {
+    /// Start a region at this address in an ELF, PE32+ or flat image.
+    #[arg(long, visible_alias = "entry", value_parser = number, requires_all = ["stop", "output"])]
+    pub start: Option<u64>,
+    /// Exclusive end address of the region.
+    #[arg(long, value_parser = number, requires = "start")]
+    pub stop: Option<u64>,
+    /// Name an input. Use REG+REG for mirrors or @ADDRESS for memory.
+    #[arg(long, value_name = "NAME=LOCATION[:BYTES]", value_parser = place, requires = "start")]
+    pub input: Vec<Place>,
+    /// Name an output in a register or at @ADDRESS. The default width is 8 bytes.
+    #[arg(long, value_name = "NAME=LOCATION[:BYTES]", value_parser = output, requires = "start")]
+    pub output: Vec<Place>,
+    /// Reuse only the start, stop and input/output declarations of a manifest.
+    #[arg(long, value_name = "FIXTURE")]
+    pub layout: Option<PathBuf>,
+    /// Load headerless machine code at this base address.
+    #[arg(long, value_name = "ADDRESS", value_parser = number, requires = "region")]
+    pub raw_base: Option<u64>,
+    /// Set an initial register. Repeat for more registers.
+    #[arg(long, value_name = "REG=VALUE", value_parser = register, requires = "region")]
+    pub register: Vec<(String, u64)>,
+    /// Map zeroed data pages covering the specified byte range.
+    #[arg(long, value_name = "ADDRESS:BYTES", value_parser = mapping, requires = "region")]
+    pub map: Vec<Region>,
+    /// Initialize a mapped little-endian word. The default width is 8 bytes.
+    #[arg(long, value_name = "ADDRESS=NUMBER[:BYTES]", value_parser = data, requires = "region")]
+    pub data: Vec<Patch>,
+    /// Initial flag register for a direct start.
+    #[arg(long, value_parser = number, requires = "region")]
+    pub rflags: Option<u64>,
+    /// Start the Linux ELF in RAX and capture its state at the region in memory.
+    #[arg(
+        long,
+        requires = "region",
+        conflicts_with_all = ["register", "map", "data", "rflags", "raw_base"],
+    )]
+    pub capture: bool,
+    /// Standard input for the captured Linux program.
+    #[arg(long, value_name = "FILE", requires = "capture")]
+    pub stdin: Option<PathBuf>,
+    /// Maximum startup instructions before the region (default 10 billion).
+    #[arg(long, requires = "capture", value_parser = clap::value_parser!(u64).range(1..))]
+    pub capture_limit: Option<u64>,
 }
 
 #[derive(Args)]
@@ -216,6 +361,147 @@ pub(super) struct SliceIt {
 
 fn slice_names() -> PossibleValuesParser {
     PossibleValuesParser::new(Follow::ALL.map(Follow::name))
+}
+
+fn positive(text: &str) -> Result<usize, String> {
+    let count = text.parse::<usize>().map_err(|error| error.to_string())?;
+
+    if count == 0 {
+        return Err("expected a positive count".into());
+    }
+
+    Ok(count)
+}
+
+fn case(text: &str) -> Result<Case, String> {
+    let changes = text
+        .split(',')
+        .map(str::trim)
+        .map(assignment)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    Ok(Case(changes))
+}
+
+fn split(text: &str) -> Result<(&str, &str), String> {
+    let (name, value) = text
+        .split_once('=')
+        .filter(|(name, value)| !name.trim().is_empty() && !value.is_empty())
+        .ok_or("expected NAME=VALUE")?;
+
+    Ok((name, value))
+}
+
+fn register_name(text: &str) -> Result<String, String> {
+    if Reg::from_name(text).is_none_or(|reg| reg == Reg::SYSTEM_FLAGS) {
+        return Err(format!("unknown register {text:?}"));
+    }
+
+    Ok(text.to_owned())
+}
+
+fn register(text: &str) -> Result<(String, u64), String> {
+    let (name, value) = split(text)?;
+
+    Ok((register_name(name)?, number(value)?))
+}
+
+fn range(text: &str) -> Result<(String, RangeInclusive<u64>), String> {
+    let (name, bounds) = split(text)?;
+    let (first, last) = bounds.split_once("..=").ok_or("expected WORD=MIN..=MAX")?;
+    let minimum = number(first)?;
+    let maximum = number(last)?;
+
+    if minimum > maximum {
+        return Err("the minimum must be at most the maximum".into());
+    }
+
+    Ok((name.into(), minimum..=maximum))
+}
+
+fn mapping(text: &str) -> Result<Region, String> {
+    let (address, bytes) = text.split_once(':').ok_or("expected ADDRESS:BYTES")?;
+    let start = number(address)?;
+    let len = number(bytes)?;
+
+    if len == 0 || start.checked_add(len).is_none() {
+        return Err("a mapping must have a positive, non-wrapping length".into());
+    }
+
+    Ok(Region {
+        start,
+        len,
+        why: "Declared on the command line".into(),
+    })
+}
+
+fn width(text: &str) -> Result<(&str, u64), String> {
+    match text.split_once(':') {
+        Some((value, bytes)) => Ok((value, number(bytes)?)),
+        None => Ok((text, 8)),
+    }
+}
+
+fn data(text: &str) -> Result<Patch, String> {
+    let (address, value) = split(text)?;
+    let at = number(address)?;
+    let (value, size) = width(value)?;
+    let initial = number(value)?;
+
+    if !(1..=8).contains(&size) || at.checked_add(size).is_none() {
+        return Err("a data word needs 1 to 8 bytes at a non-wrapping address".into());
+    }
+
+    if size < 8 && initial >> (8 * size) != 0 {
+        return Err(format!("{value} does not fit in {size} bytes"));
+    }
+
+    let bytes = hex(&initial.to_le_bytes()[..size as usize]);
+
+    Ok(Patch {
+        at,
+        bytes,
+        why: "Initial data supplied on the command line".into(),
+    })
+}
+
+fn place(text: &str) -> Result<Place, String> {
+    let (name, location) = split(text)?;
+    let (at, size) = width(location)?;
+
+    if size == 0 {
+        return Err("a place needs at least one byte".into());
+    }
+
+    let mut place = Place {
+        name: name.into(),
+        reg: Vec::new(),
+        mem: None,
+        size,
+        fields: Vec::new(),
+    };
+
+    if let Some(address) = at.strip_prefix('@') {
+        place.mem = Some(number(address)?);
+    } else {
+        if size > 8 {
+            return Err("a register holds at most 8 bytes".into());
+        }
+
+        place.reg = at.split('+').map(register_name).collect::<Result<_, _>>()?;
+    }
+
+    Ok(place)
+}
+
+fn output(text: &str) -> Result<Place, String> {
+    let place = place(text)?;
+
+    if place.reg.len() > 1 {
+        return Err("only input registers can be mirrored".into());
+    }
+
+    Ok(place)
 }
 
 fn assignment(text: &str) -> Result<(String, InputValue), String> {

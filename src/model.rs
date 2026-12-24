@@ -24,6 +24,10 @@
 //! memory, registers and stubs of the fixture. It says nothing about how often
 //! the loop is taken, so a run that never ends is described as well.
 
+mod window;
+
+pub(crate) use window::Window;
+
 use crate::fixture::{Fixture, Word};
 use crate::lockstep::{Failure, Lockstep};
 use crate::loops::repetition;
@@ -138,6 +142,8 @@ pub enum ModelError {
     Undefined { what: String, on: String },
     #[error("the {0} depends on the contents of a table")]
     Table(String),
+    #[error("an access can alias the moving cell on page {0:#x}")]
+    Alias(u64),
     /// A run did not go where the conditions of another one say.
     #[error("the conditions of a path are wrong: {0}")]
     Path(String),
@@ -155,6 +161,7 @@ struct Program {
     fixture: Fixture,
     head: Option<Head>,
     path_steps: u64,
+    window: Option<Window>,
 }
 
 #[derive(Clone)]
@@ -175,49 +182,115 @@ struct Run {
 
 /// Describe what the region of a fixture does for every value of its inputs.
 ///
-/// The values that the inputs have in the fixture must make the program go
-/// round its loop at least twice. A program for which there are no such values
-/// is described if the number of its paths is small.
+/// The sample must expose a repeated loop body unless the program has
+/// few enough paths to describe without a loop cut. Use [`crate::devirtualize()`]
+/// to allow the search to propose a cut from a second witness.
 pub fn recover(fixture: &Fixture, options: &Options) -> Result<Model, ModelError> {
-    let mut program = Program {
-        fixture: fixture.clone(),
-        head: None,
-        path_steps: options.path_steps,
+    let program = Program::record(fixture, options, None)?;
+
+    program.search(options, &mut None)
+}
+
+/// The one-command workflow can try an alternate loop witness and optionally
+/// scope the entry to a private page. Its guards check the exact domain used
+/// during exploration. Every candidate passes the same frame and coverage tests.
+pub(crate) fn recover_in(
+    fixture: &Fixture,
+    options: &Options,
+    window: Option<Window>,
+) -> Result<Model, ModelError> {
+    let mut program = Program::record(fixture, options, window)?;
+    let mut alternate = None;
+
+    let failure = match program.clone().search(options, &mut alternate) {
+        Ok(model) => return Ok(model),
+        Err(error @ ModelError::Segment(SegmentError::NoEnd(_))) => error,
+        Err(error) => return Err(error),
     };
-    program.head = program.find_head(options.steps)?;
-    let mut again = program.clone();
-    let error = match program.all_paths(options) {
-        Ok((starts, heads)) => return program.model(starts, heads),
-        Err(error) => error,
+
+    let Some(inputs) = alternate else {
+        return Err(failure);
     };
-    let endless = matches!(
-        error,
-        ModelError::Segment(SegmentError::NoEnd(_)) | ModelError::Paths(_)
-    );
-    // A path that never got back to the frame may have met the head with some
-    // other number in a place that did not change in the sample.
-    if let (true, Some(head)) = (endless, &mut again.head) {
-        head.every_visit = true;
-        if let Ok((starts, heads)) = again.all_paths(options) {
-            return again.model(starts, heads);
-        }
-    }
-    Err(error)
+
+    // The alternate trace proposes a cut only. Start the new search with
+    // the original fixture, including its initial memory and input values.
+    let mut probe = program.clone();
+    probe.fixture.set_values(&inputs);
+    let limit = options.steps.min(options.path_steps);
+    let Some(head) = probe.find_head(limit, true)? else {
+        return Err(failure);
+    };
+    program.head = Some(head);
+
+    program.search(options, &mut None)
 }
 
 impl Program {
-    /// The paths from the start and from the head. Makes variables of places
+    fn record(
+        fixture: &Fixture,
+        options: &Options,
+        window: Option<Window>,
+    ) -> Result<Self, ModelError> {
+        let mut program = Self {
+            fixture: fixture.clone(),
+            head: None,
+            path_steps: options.path_steps,
+            window,
+        };
+        program.head = program.find_head(options.steps, false)?;
+
+        Ok(program)
+    }
+
+    fn search(
+        mut self,
+        options: &Options,
+        alternate: &mut Option<Vec<u64>>,
+    ) -> Result<Model, ModelError> {
+        if let (Some(window), Some(head)) = (self.window, &mut self.head) {
+            head.vars.extend(window.words());
+        }
+
+        let mut again = self.clone();
+        let error = match self.all_paths(options, alternate) {
+            Ok((starts, heads)) => return self.model(starts, heads),
+            Err(error) => error,
+        };
+        let endless = matches!(
+            error,
+            ModelError::Segment(SegmentError::NoEnd(_)) | ModelError::Paths(_)
+        );
+
+        // A path may have met the head with another number in a place that
+        // never changed in the sample. Let widening discover those variables.
+        if let (true, Some(head)) = (endless, &mut again.head) {
+            head.every_visit = true;
+
+            match again.all_paths(options, alternate) {
+                Ok((starts, heads)) => return again.model(starts, heads),
+                Err(ModelError::Segment(SegmentError::NoEnd(_)) | ModelError::Paths(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        Err(error)
+    }
+
+    /// The paths from the start and from the head. Make variables of places
     /// until every path to the head leads to the frame.
-    fn all_paths(&mut self, options: &Options) -> Result<(Vec<Run>, Vec<Run>), ModelError> {
+    fn all_paths(
+        &mut self,
+        options: &Options,
+        alternate: &mut Option<Vec<u64>>,
+    ) -> Result<(Vec<Run>, Vec<Run>), ModelError> {
         loop {
-            let sample = self.values(Origin::Start);
-            let starts = self.explore(Origin::Start, sample, options)?;
+            let starts = self.explore(Origin::Start, options, alternate)?;
             let heads = if self.head.is_some() {
-                let sample = self.values(Origin::Head);
-                self.explore(Origin::Head, sample, options)?
+                self.explore(Origin::Head, options, &mut None)?
             } else {
                 Vec::new()
             };
+
             if !self.widen(starts.iter().chain(&heads)) {
                 return Ok((starts, heads));
             }
@@ -230,22 +303,28 @@ impl Program {
 
     /// Run the sample once to see where it repeats itself and which places
     /// differ between the rounds.
-    fn find_head(&self, limit: u64) -> Result<Option<Head>, ModelError> {
+    fn find_head(&self, limit: u64, prefix: bool) -> Result<Option<Head>, ModelError> {
         let stop = self.stop();
         let mut ids: HashMap<u64, u32> = HashMap::new();
         let mut trace: Vec<u32> = Vec::new();
+
         self.run_numbers(limit, |m| {
-            if m.cpu.pc == stop {
+            if m.cpu.pc == stop || (prefix && m.step == limit) {
                 return true;
             }
+
             let next = ids.len() as u32;
             trace.push(*ids.entry(m.cpu.pc).or_insert(next));
+
             false
         })?;
+
         let Some(found) = repetition(&trace) else {
             return Ok(None);
         };
+
         drop(trace);
+
         // The first rounds and the last one.
         let start = found.start as u64;
         let mut at: Vec<u64> = (0..found.rounds().min(4) as u64)
@@ -255,14 +334,18 @@ impl Program {
         let mut frame = None;
         let mut vars = BTreeSet::new();
         let last = found.last_round() as u64;
+
         self.run_numbers(limit, |m| {
             if at.contains(&m.step) {
                 let frame = frame.get_or_insert_with(|| State::of(m));
                 vars.extend(frame.differences(m, &BTreeSet::new(), false));
             }
+
             m.step == last
         })?;
+
         let frame = frame.expect("the first round is part of the run");
+
         Ok(Some(Head {
             frame,
             vars,
@@ -331,49 +414,89 @@ impl Program {
     /// Run from the start or from the head to where a path ends. If the number
     /// of instructions is given, it has to end after so many.
     fn run(&self, from: Origin, values: &[u64], steps: Option<u64>) -> Result<Run, ModelError> {
-        let lockstep = self.start(from, values)?;
+        let mut lockstep = self.start(from, values)?;
+        let mut watch = self
+            .window
+            .map(|window| window.watch(&mut lockstep.machine, from));
         let stop = self.stop();
-        let segment = Segment::run(lockstep, self.path_steps, |m| {
+        let mut segment = Segment::run(lockstep, self.path_steps, |m| {
+            if let Some(watch) = &mut watch {
+                watch.observe(m);
+            }
+
             let begun = from == Origin::Start || m.step > 0;
+
             m.cpu.pc == stop && begun
                 || match steps {
                     None => begun && self.at_head(m),
                     Some(steps) => m.step == steps,
                 }
         })?;
+
+        if let Some(watch) = watch {
+            watch.finish(&mut segment)?;
+        }
+
         let machine = &segment.machine;
+
         if machine.cpu.pc != stop && !self.at_head(machine) {
             let (pc, step) = (machine.cpu.pc, machine.step);
             let what = format!("after {step} instructions RAX is at {pc:#x}, not at the head");
+
             return Err(ModelError::Path(what));
         }
+
         let to = if segment.machine.cpu.pc == stop {
             To::Stop
         } else {
             To::Head
         };
+
         Ok(Run { segment, to })
     }
 
-    /// Every path, the one of `sample` first.
+    /// Explore the sample first, saving a witness for an overlong entry path.
     fn explore(
         &self,
         from: Origin,
-        sample: Vec<u64>,
         options: &Options,
+        alternate: &mut Option<Vec<u64>>,
     ) -> Result<Vec<Run>, ModelError> {
+        let sample = self.values(from);
         let vars = self.vars(from);
         let mut graph = Graph::new(Arc::new(NoRom));
         let leaves: Vec<TermId> = vars.iter().map(|(n, w)| graph.input(n, *w)).collect();
         let mut others: Vec<TermId> = Vec::new();
+
+        if let (Origin::Start, Some(window)) = (from, self.window) {
+            others.push(window.guard(&mut graph));
+        }
+
         let mut runs = Vec::new();
         let mut next = Some(sample.clone());
+
         while let Some(values) = next {
             if runs.len() == options.paths {
                 return Err(ModelError::Paths(options.paths));
             }
-            let run = self.run(from, &values, None)?;
-            let conditions: Vec<TermId> = run.segment.conditions.iter().map(|c| c.term).collect();
+
+            let run = match self.run(from, &values, None) {
+                Err(error @ ModelError::Segment(SegmentError::NoEnd(_)))
+                    if from == Origin::Start && values != sample =>
+                {
+                    *alternate = Some(values);
+
+                    return Err(error);
+                }
+                result => result?,
+            };
+
+            let conditions: Vec<_> = run
+                .segment
+                .conditions
+                .iter()
+                .map(|condition| condition.term)
+                .collect();
             let mut assumed = BTreeMap::new();
             let at = |i: usize| format!("path at {:#x}", run.segment.conditions[i].pc);
             let conditions = import(
@@ -388,21 +511,25 @@ impl Program {
             debug_assert_eq!(graph.eval(&[taken], &values), Ok(vec![1]));
             others.push(graph.un(crate::word::UnOp::Not, taken));
             runs.push(run);
+
             next = match smt::solve(&graph, &others, &options.solver) {
                 Answer::Unsat => None,
                 Answer::Unknown(why) => return Err(ModelError::Unknown(why)),
                 Answer::Sat(mut found) => {
                     // What does not matter stays as it was.
                     let matters = graph.support(others.iter().copied());
+
                     for (i, value) in found.iter_mut().enumerate() {
                         if matters.binary_search(&LeafId(i as u32)).is_err() {
                             *value = sample[i];
                         }
                     }
+
                     Some(found)
                 }
             };
         }
+
         Ok(runs)
     }
 
@@ -454,6 +581,7 @@ impl Program {
         let some: Vec<Option<TermId>> = start_leaves.into_iter().map(Some).collect();
         let from_start = paths(&mut starts, &some)?;
         let from_head = paths(&mut heads, &head_leaves)?;
+
         Ok(Model {
             graph,
             inputs,
@@ -604,7 +732,7 @@ pub(crate) fn import(
     }))
 }
 
-fn is_cpuid(graph: &Graph, leaf: LeafId) -> bool {
+pub(crate) fn is_cpuid(graph: &Graph, leaf: LeafId) -> bool {
     match graph.leaf_info(leaf).kind {
         LeafKind::External { what, .. } => !matches!(what, External::TscLo | External::TscHi),
         _ => false,

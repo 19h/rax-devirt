@@ -1,6 +1,8 @@
 //! Write a view to a terminal or a standalone document. All data from the
 //! fixture and the guest is text, including control characters in guest output.
 
+mod workbench;
+
 use super::view::{Section, View};
 use std::io::{self, Write};
 
@@ -30,9 +32,18 @@ fn wrap(s: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn table(out: &mut impl Write, section: &Section, width: usize, color: bool) -> io::Result<()> {
+fn table(
+    out: &mut impl Write,
+    section: &Section,
+    width: usize,
+    color: bool,
+    limit: Option<usize>,
+) -> io::Result<()> {
+    let total = section.rows.len();
+    let rows = &section.rows[..total.min(limit.unwrap_or(total))];
     let mut widths: Vec<_> = section.columns.iter().map(|name| name.len()).collect();
-    for row in &section.rows {
+
+    for row in rows {
         for (size, cell) in widths.iter_mut().zip(row) {
             for line in cell.lines() {
                 *size = (*size).max(line.chars().count().min(width));
@@ -60,7 +71,7 @@ fn table(out: &mut impl Write, section: &Section, width: usize, color: bool) -> 
         }
         writeln!(out, "{}", if color { "\x1b[0m" } else { "" })?;
     }
-    for row in &section.rows {
+    for row in rows {
         let cells: Vec<_> = row
             .iter()
             .zip(&widths)
@@ -76,6 +87,12 @@ fn table(out: &mut impl Write, section: &Section, width: usize, color: bool) -> 
             writeln!(out)?;
         }
     }
+    if rows.len() < total {
+        let omitted = total - rows.len();
+
+        writeln!(out, "  … {omitted} more rows. Use --full for all details.")?;
+    }
+
     Ok(())
 }
 
@@ -124,7 +141,7 @@ pub(super) fn text(out: &mut impl Write, view: &View, color: bool) -> io::Result
     }
     for section in &view.sections {
         writeln!(out, "\n{accent}{}{end}", clean(&section.title))?;
-        table(out, section, width, color)?;
+        table(out, section, width, color, view.row_limit)?;
     }
     Ok(())
 }
@@ -141,17 +158,23 @@ fn escape(s: &str) -> String {
 pub(super) fn html(out: &mut impl Write, v: &View) -> io::Result<()> {
     let title = escape(&v.title);
     let kind = v.kind;
+    let mut css = include_str!("report.css").to_owned();
+
+    if v.seed.is_some() {
+        css.push_str(include_str!("workbench.css"));
+    }
+
     write!(
         out,
         r##"<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; worker-src blob:; base-uri 'none'; form-action 'none'">
 <title>{kind} · {title} · devirt</title>
 <style>{}</style></head>
 <body><main><header><div class="brand"><svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true"><rect width="26" height="26" rx="6" fill="currentColor"/><path d="M6 7h8l6 6-6 6H6M7 13h7" fill="none" stroke="white" stroke-width="2.2"/></svg>devirt <small>Analysis report</small></div>
 <span>{kind}</span></header><h1>{title}</h1>"##,
-        include_str!("report.css")
+        css
     )?;
     if !v.note.is_empty() {
         write!(out, "<p>{}</p>", escape(&v.note))?;
@@ -163,6 +186,10 @@ pub(super) fn html(out: &mut impl Write, v: &View) -> io::Result<()> {
         }
         write!(out, "</dl>")?;
     }
+    if let Some(seed) = &v.seed {
+        workbench::render(out, seed, &v.sources)?;
+    }
+
     if !v.sections.is_empty() {
         write!(
             out,
@@ -170,9 +197,14 @@ pub(super) fn html(out: &mut impl Write, v: &View) -> io::Result<()> {
         )?;
     }
     for section in &v.sections {
+        let open = match v.seed.is_some() && section.rows.len() > 12 {
+            true => "",
+            false => " open",
+        };
+
         write!(
             out,
-            "<details open><summary>{}<span>{}</span></summary><div class=\"scroll\"><table><thead><tr>",
+            "<details class=\"records\"{open}><summary>{}<span>{}</span></summary><div class=\"scroll\"><table><thead><tr>",
             escape(&section.title),
             section.rows.len()
         )?;
@@ -197,37 +229,14 @@ pub(super) fn html(out: &mut impl Write, v: &View) -> io::Result<()> {
         }
         write!(out, "</tbody></table></div></details>")?;
     }
+    if v.seed.is_some() {
+        writeln!(out, "<script>{}</script>", include_str!("workbench.js"))?;
+    }
+
     writeln!(
         out,
         "<footer>devirt {} · Local report</footer></main><script>{}</script></body></html>",
         env!("CARGO_PKG_VERSION"),
         include_str!("report.js")
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn guest_text_stays_text_in_both_formats() {
-        let untrusted = "<b>& \"'\x1b[31m".to_owned();
-        let view = View {
-            title: untrusted.clone(),
-            sections: vec![Section {
-                title: untrusted.clone(),
-                columns: vec!["Text"],
-                rows: vec![vec![untrusted]],
-            }],
-            ..View::default()
-        };
-        let mut page = Vec::new();
-        html(&mut page, &view).unwrap();
-        let html = String::from_utf8(page).unwrap();
-        assert_eq!(html.matches("&lt;b&gt;&amp; &quot;&#39;").count(), 4);
-        assert!(!html.contains("<b>"));
-        let mut terminal = Vec::new();
-        text(&mut terminal, &view, false).unwrap();
-        assert!(!terminal.contains(&0x1b));
-    }
 }

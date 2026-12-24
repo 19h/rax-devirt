@@ -1,11 +1,11 @@
 //! Fixture discovery and input preparation shared by all fixture commands.
 
 use super::Error;
-use super::args::{InputValue, Inputs};
-use devirt::fixture::{Fixture, Place};
+use super::args::Inputs;
+use super::changes::Changes;
+use devirt::fixture::{Fixture, Manifest, Place};
 use serde_json::{Value, json};
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 fn directory() -> PathBuf {
@@ -16,7 +16,7 @@ fn directory() -> PathBuf {
 
 /// An explicit path always wins. Only a bare, extensionless name is a
 /// candidate for lookup. Never hide a bad file behind another manifest.
-fn resolve(path: &Path) -> Result<PathBuf, Error> {
+pub(super) fn resolve(path: &Path) -> Result<PathBuf, Error> {
     let mut parts = path.components();
     let bare = matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none();
     if !bare || path.extension().is_some() || path.try_exists()? {
@@ -73,41 +73,9 @@ pub(super) fn list(dir: Option<&Path>) -> Result<Value, Error> {
 impl Inputs {
     fn prepare(&self, path: &Path) -> Result<Fixture, Error> {
         let mut fixture = Fixture::load(path)?;
-        for (name, value) in &self.set {
-            match value {
-                InputValue::File(file) => {
-                    let place = fixture.input(name).ok_or_else(|| {
-                        format!(
-                            "no whole input {name:?} for @FILE. Run `devirt inspect {}`.",
-                            path.display()
-                        )
-                    })?;
-                    let mut bytes = Vec::new();
-                    // A wrong file should never require reading more than size + 1.
-                    let input = fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
-                    input
-                        .take(place.size + 1)
-                        .read_to_end(&mut bytes)
-                        .map_err(|e| format!("{file}: {e}"))?;
-                    if bytes.len() as u64 > place.size {
-                        return Err(format!(
-                            "{file}: input {name:?} takes exactly {} bytes, file is longer",
-                            place.size
-                        )
-                        .into());
-                    }
-                    fixture
-                        .set_bytes(name, &bytes)
-                        .map_err(|e| format!("{file}: {e}"))?;
-                }
-                InputValue::Number(number) => fixture.set_word(name, *number).map_err(|e| {
-                    format!(
-                        "{e}. Run `devirt inspect {}` to see the inputs.",
-                        path.display()
-                    )
-                })?,
-            }
-        }
+        let changes = Changes::read(&fixture.manifest, &self.set, Some(path))?;
+        changes.apply(&mut fixture)?;
+
         Ok(fixture)
     }
 
@@ -132,14 +100,38 @@ impl Inputs {
             "elf": elf.to_string_lossy(), "sha256": m.sha256,
             "start": format!("{:#x}", m.start), "stop": format!("{:#x}", m.stop),
             "inputs": inputs, "outputs": outputs,
-            "patches": m.patch.iter().map(|p| json!({
-                "at": format!("{:#x}", p.at), "bytes": p.bytes, "why": p.why,
-            })).collect::<Vec<_>>(),
-            "maps": m.map.iter().map(|r| json!({
-                "start": format!("{:#x}", r.start), "bytes": r.len, "why": r.why,
-            })).collect::<Vec<_>>(),
+            "patches": patches(m),
+            "maps": maps(m),
         }))
     }
+}
+
+pub(super) fn patches(manifest: &Manifest) -> Vec<Value> {
+    manifest
+        .patch
+        .iter()
+        .map(|patch| {
+            json!({
+                "at": format!("{:#x}", patch.at),
+                "bytes": patch.bytes,
+                "why": patch.why,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn maps(manifest: &Manifest) -> Vec<Value> {
+    manifest
+        .map
+        .iter()
+        .map(|region| {
+            json!({
+                "start": format!("{:#x}", region.start),
+                "bytes": region.len,
+                "why": region.why,
+            })
+        })
+        .collect()
 }
 
 fn describe(place: &Place, values: &mut impl Iterator<Item = u64>) -> Value {

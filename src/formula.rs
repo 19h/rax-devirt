@@ -149,6 +149,11 @@ impl Formula {
         })
     }
 
+    /// External values for specializing the live terms of a recorded run.
+    pub(crate) fn bindings(&self) -> &[u64] {
+        &self.values
+    }
+
     /// The terms of all assumptions that are not proved.
     fn open(&self) -> impl Iterator<Item = (usize, Constraint)> {
         let all = self.assumptions.iter().enumerate();

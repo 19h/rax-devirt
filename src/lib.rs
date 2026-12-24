@@ -4,9 +4,10 @@
 //! SMIR into a small closed instruction set, runs that beside RAX to check it,
 //! builds expressions from it and proves statements about them with z3.
 //!
-//! Start with [`Fixture`] and [`replay()`] for a checked run. Use
-//! [`lockstep::Lockstep`] for per-instruction access, [`model::recover`] for
-//! a model of a loop, or [`formula::Formula`] to check a path on other inputs.
+//! Start with [`Fixture`] and [`devirtualize()`] to recover, check and export a
+//! reusable [`devirtualize::Program`]. Use [`replay()`] for one checked run,
+//! [`lockstep::Lockstep`] for per-instruction access, [`model::recover`] for a
+//! model of a loop, or [`formula::Formula`] to check a path on other inputs.
 //!
 //! ```
 //! use devirt::{Fixture, ReplayOptions, replay};
@@ -23,12 +24,14 @@
 //!
 //! `DESIGN.md` states the contracts between the modules.
 
+pub use devirtualize::devirtualize;
 pub use fixture::Fixture;
 pub use replay::{ReplayError, ReplayOptions, ReplayReport, replay};
 
 pub mod capture;
 pub mod cpu;
 pub mod detect;
+pub mod devirtualize;
 pub mod divide;
 pub mod exec;
 pub mod explore;

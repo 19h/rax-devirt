@@ -7,6 +7,10 @@
 //!
 //! Paths in a manifest are relative to it.
 
+mod pe;
+
+pub use pe::load_pe;
+
 use crate::cpu::Cpu;
 use crate::machine::{InputError, Machine};
 use crate::mem::{Denied, Image, PAGE, Prot};
@@ -35,6 +39,8 @@ pub struct Manifest {
     pub name: String,
     /// What the region is and where the setup comes from.
     pub about: String,
+    /// Path to a fixed-address image. Both `image` and `elf` are accepted in TOML.
+    #[serde(alias = "image")]
     pub elf: PathBuf,
     /// SHA-256 of the binary, in hexadecimal.
     pub sha256: String,
@@ -145,10 +151,101 @@ pub struct Fixture {
     pub cpu: Cpu,
 }
 
+enum WordTarget {
+    Whole { size: usize },
+    Field { address: u64, size: usize },
+}
+
+impl Manifest {
+    fn input_names(&self) -> String {
+        let names: Vec<_> = self.input.iter().map(|p| p.name.as_str()).collect();
+
+        if names.is_empty() {
+            return "(none)".into();
+        }
+
+        names.join(", ")
+    }
+
+    /// Check a numeric assignment against a layout before an image exists.
+    /// Call [`Self::validate_layout`] first when using a new declaration.
+    pub fn check_word(&self, name: &str, value: u64) -> Result<(), String> {
+        self.word_target(name, value).map(|_| ())
+    }
+
+    fn word_target(&self, name: &str, value: u64) -> Result<WordTarget, String> {
+        if let Some(place) = self.input.iter().find(|place| place.name == name) {
+            let size = place.size;
+
+            if size > 8 {
+                return Err(format!(
+                    "input {name:?} takes {size} bytes, use @FILE or a word name"
+                ));
+            }
+
+            if size < 8 && value >> (8 * size) != 0 {
+                let width = size * 8;
+
+                return Err(format!(
+                    "{value:#x} does not fit the {width}-bit input {name:?}"
+                ));
+            }
+
+            return Ok(WordTarget::Whole {
+                size: size as usize,
+            });
+        }
+
+        for place in &self.input {
+            let Some(mut address) = place.mem else {
+                continue;
+            };
+
+            for word in place.words() {
+                let size = usize::from(word.width / 8);
+
+                if word.name == name {
+                    word.check_value(value)?;
+
+                    return Ok(WordTarget::Field { address, size });
+                }
+
+                address += size as u64;
+            }
+        }
+
+        Err(format!(
+            "no input or word {name:?}, inputs: {}",
+            self.input_names()
+        ))
+    }
+
+    /// Read the declaration alone, without opening the program image.
+    pub fn read(path: &Path) -> Result<Self, FixtureError> {
+        let text = String::from_utf8(read(path)?).map_err(|_| invalid(path, "not UTF-8"))?;
+
+        toml::from_str(&text).map_err(|error| invalid(path, error.to_string()))
+    }
+
+    /// Validate names, widths, fields and overlaps before a startup capture.
+    /// Actual mappings are checked independently when the image is available.
+    pub fn validate_layout(&self) -> Result<(), String> {
+        self.check_places(None)
+    }
+
+    fn check_places(&self, image: Option<&Image>) -> Result<(), String> {
+        for place in self.input.iter().chain(&self.output) {
+            place.check(image)?;
+        }
+
+        check_together(self)
+    }
+}
+
 impl Fixture {
     pub fn load(path: &Path) -> Result<Fixture, FixtureError> {
-        let text = String::from_utf8(read(path)?).map_err(|_| invalid(path, "not UTF-8"))?;
-        let manifest = toml::from_str(&text).map_err(|e| invalid(path, e.to_string()))?;
+        let manifest = Manifest::read(path)?;
+
         Fixture::new(manifest, path)
     }
 
@@ -156,17 +253,63 @@ impl Fixture {
     pub fn new(manifest: Manifest, path: &Path) -> Result<Fixture, FixtureError> {
         let elf_path = path.parent().unwrap_or(Path::new(".")).join(&manifest.elf);
         let elf = read(&elf_path)?;
-        let hash = hex(&Sha256::digest(&elf));
+
+        Self::from_bytes(manifest, path, &elf)
+    }
+
+    /// Prepare a region from x86-64 ELF or PE32+ bytes. This includes Linux
+    /// captures held in memory. Hash and setup validation are the same as
+    /// for a file-backed fixture. The path is used in diagnostics.
+    pub fn from_bytes(manifest: Manifest, path: &Path, bytes: &[u8]) -> Result<Self, FixtureError> {
+        let loader = if bytes.starts_with(b"MZ") {
+            load_pe
+        } else {
+            load_elf
+        };
+
+        Self::prepare(manifest, path, bytes, loader)
+    }
+
+    /// Place a raw, headerless code image at a caller-supplied address.
+    /// Extra mappings and initial data come from the same manifest as usual.
+    pub fn from_flat(
+        manifest: Manifest,
+        path: &Path,
+        bytes: &[u8],
+        base: u64,
+    ) -> Result<Self, FixtureError> {
+        Self::prepare(manifest, path, bytes, |code| {
+            let mut image = Image::new();
+            image.try_map_zero(base, code.len() as u64, Prot::CODE)?;
+            image.write(base, code).expect("mapped above");
+
+            Ok(image)
+        })
+    }
+
+    fn prepare(
+        manifest: Manifest,
+        path: &Path,
+        bytes: &[u8],
+        load: impl FnOnce(&[u8]) -> Result<Image, String>,
+    ) -> Result<Self, FixtureError> {
+        let image_path = path.parent().unwrap_or(Path::new(".")).join(&manifest.elf);
+        let hash = hex(&Sha256::digest(bytes));
+
         if hash != manifest.sha256 {
             let what = format!("SHA-256 is {hash}, the manifest says {}", manifest.sha256);
-            return Err(invalid(&elf_path, what));
+
+            return Err(invalid(&image_path, what));
         }
-        let mut image = load_elf(&elf).map_err(|what| invalid(&elf_path, what))?;
+
+        let mut image = load(bytes).map_err(|what| invalid(&image_path, what))?;
+
         for region in &manifest.map {
             image
                 .try_map_zero(region.start, region.len, Prot::DATA)
                 .map_err(|e| invalid(path, format!("bad region: {e}")))?;
         }
+
         for patch in &manifest.patch {
             let bytes = unhex(&patch.bytes)
                 .ok_or_else(|| invalid(path, format!("bad patch bytes {:?}", patch.bytes)))?;
@@ -174,23 +317,31 @@ impl Fixture {
                 .write(patch.at, &bytes)
                 .map_err(|a| invalid(path, format!("patch of unmapped address {a:#x}")))?;
         }
+
         let mut cpu = Cpu {
             pc: manifest.start,
             ..Cpu::default()
         };
         let bad = manifest.rflags & !POSSIBLE_FLAGS;
+
         if bad != 0 {
             let what = format!("rflags has bits that a replay does not allow: {bad:#x}");
+
             return Err(invalid(path, what));
         }
+
         cpu.set_rflags(manifest.rflags);
+
         for (name, &value) in &manifest.registers {
-            cpu.set(register(name).map_err(|e| invalid(path, e))?, value);
+            let register = register(name).map_err(|error| invalid(path, error))?;
+
+            cpu.set(register, value);
         }
-        for place in manifest.input.iter().chain(&manifest.output) {
-            place.check(&image).map_err(|e| invalid(path, e))?;
-        }
-        check_together(&manifest).map_err(|e| invalid(path, e))?;
+
+        manifest
+            .check_places(Some(&image))
+            .map_err(|error| invalid(path, error))?;
+
         Ok(Fixture {
             manifest,
             image,
@@ -207,16 +358,7 @@ impl Fixture {
     }
 
     pub(crate) fn input_names(&self) -> String {
-        let names: Vec<_> = self
-            .manifest
-            .input
-            .iter()
-            .map(|p| p.name.as_str())
-            .collect();
-        if names.is_empty() {
-            return "(none)".into();
-        }
-        names.join(", ")
+        self.manifest.input_names()
     }
 
     /// Set a scalar input or one word of a larger input by its exact name
@@ -224,33 +366,13 @@ impl Fixture {
     /// [`Self::set`], this checks the width. Field ranges guide exploration
     /// and do not restrict concrete runs.
     pub fn set_word(&mut self, name: &str, value: u64) -> Result<(), String> {
-        if let Some(place) = self.input(name) {
-            if place.size > 8 {
-                let size = place.size;
-                return Err(format!(
-                    "input {name:?} takes {size} bytes, use @FILE or a word name"
-                ));
-            }
-            return self.set(name, value);
+        match self.manifest.word_target(name, value)? {
+            WordTarget::Whole { size } => self.set_bytes(name, &value.to_le_bytes()[..size]),
+            WordTarget::Field { address, size } => self
+                .image
+                .write(address, &value.to_le_bytes()[..size])
+                .map_err(|at| format!("input {name:?} covers unmapped address {at:#x}")),
         }
-        for place in &self.manifest.input {
-            let Some(mut at) = place.mem else { continue };
-            for word in place.words() {
-                let size = usize::from(word.width / 8);
-                if word.name == name {
-                    word.check_value(value)?;
-                    return self
-                        .image
-                        .write(at, &value.to_le_bytes()[..size])
-                        .map_err(|a| format!("input {name:?} covers unmapped address {a:#x}"));
-                }
-                at += size as u64;
-            }
-        }
-        Err(format!(
-            "no input or word {name:?}, inputs: {}",
-            self.input_names()
-        ))
     }
 
     /// Give an input of up to eight bytes a value.
@@ -434,38 +556,54 @@ impl Word {
 }
 
 impl Place {
-    fn check(&self, image: &Image) -> Result<(), String> {
+    fn check(&self, image: Option<&Image>) -> Result<(), String> {
         let name = &self.name;
+
         match (self.mem, self.reg.len()) {
             (Some(_), 0) => {}
             (None, 1..) if (1..=8).contains(&self.size) => {}
             _ => return Err(format!("{name:?} is neither registers nor memory")),
         }
+
         for reg in &self.reg {
             register(reg)?;
         }
+
         if let Some(at) = self.mem {
             let last = self.size.checked_sub(1).and_then(|n| at.checked_add(n));
             let last = last.ok_or(format!("{name:?} has no size or wraps"))?;
-            let mut pages = (at..=last).step_by(PAGE).chain([last]);
-            if let Some(a) = pages.find(|&a| !image.is_mapped(a)) {
-                return Err(format!("{name:?} covers unmapped address {a:#x}"));
+
+            if let Some(image) = image {
+                let mut pages = (at..=last).step_by(PAGE).chain([last]);
+
+                if let Some(a) = pages.find(|&a| !image.is_mapped(a)) {
+                    return Err(format!("{name:?} covers unmapped address {a:#x}"));
+                }
+            } else {
+                Image::page_count(at, self.size)?;
             }
         }
+
         let mut named = BTreeSet::new();
+
         for field in &self.fields {
             let bad = |what: &str| Err(format!("field {:?} of {name:?} {what}", field.name));
+
             if self.mem.is_none() || field.min > field.max {
                 return bad("is not in memory or accepts nothing");
             }
+
             let times = field.times.unwrap_or(1);
+
             if !(1..=self.size).contains(&times) || times > 1 && field.every == 0 {
                 return bad("has no number or no distance");
             }
+
             for i in 0..times {
                 let at = i
                     .checked_mul(field.every)
                     .and_then(|n| n.checked_add(field.at));
+
                 match at {
                     Some(at) if at % 8 == 0 && at < self.size && self.size - at >= 8 => {
                         if !named.insert(at) {
@@ -476,6 +614,7 @@ impl Place {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -744,7 +883,7 @@ mod tests {
             place(&["rax", "r9"], None, 8),
             place(&[], Some(0x100_0000), 0x1000),
         ] {
-            good.check(&image).unwrap();
+            good.check(Some(&image)).unwrap();
         }
         for bad in [
             place(&[], None, 8),
@@ -756,7 +895,7 @@ mod tests {
             place(&[], Some(0x100_0000), 0),
             place(&[], Some(u64::MAX), 2),
         ] {
-            assert!(bad.check(&image).is_err(), "{bad:?}");
+            assert!(bad.check(Some(&image)).is_err(), "{bad:?}");
         }
     }
 
@@ -770,7 +909,7 @@ mod tests {
         let row = "[[field]]\nname = \"x\"\nat = 8\ntimes = 2\nevery = 16\nmin = 1\nmax = 9\n";
         let one = "[[field]]\nname = \"n\"\nat = 0\n";
         let good = place(&format!("{row}{one}"));
-        good.check(&image).unwrap();
+        good.check(Some(&image)).unwrap();
         let words = good.words();
         let names: Vec<&str> = words.iter().map(|w| &*w.name).collect();
         assert_eq!(names, ["n", "x[0]", "p[16]", "x[1]", "p[32]", "p[40]"]);
@@ -786,12 +925,12 @@ mod tests {
             "[[field]]\nname = \"x\"\nat = 0\nmin = 2\nmax = 1",
             "[[field]]\nname = \"x\"\nat = 0\n[[field]]\nname = \"y\"\nat = 0",
         ] {
-            assert!(place(bad).check(&image).is_err(), "{bad}");
+            assert!(place(bad).check(Some(&image)).is_err(), "{bad}");
         }
         let mut register = place(one);
         (register.mem, register.size) = (None, 8);
         register.reg = vec!["rax".into()];
-        assert!(register.check(&image).is_err());
+        assert!(register.check(Some(&image)).is_err());
     }
 
     #[test]

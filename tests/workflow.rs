@@ -1,0 +1,353 @@
+//! Public CLI checks using synthetic ELF, PE and raw regions supplied over a pipe.
+//! No catalog, saved trace, manifest, native execution or temporary source.
+
+use devirt::capture::to_elf;
+use devirt::fixture::load_pe;
+use devirt::mem::{Image, PAGE, Prot};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+const ADDRESS: u64 = 0x18_000;
+const ADD: &[u8] = &[
+    0x48, 0x89, 0xf8, // mov rax, rdi
+    0x48, 0x01, 0xf0, // add rax, rsi
+    0x48, 0x89, 0x02, // mov [rdx], rax
+    0x90,
+];
+
+fn command() -> Command {
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_devirt"));
+    cli.env("DEVIRT_FIXTURES", "nonexistent-catalog");
+    cli.env("NO_COLOR", "1");
+
+    cli
+}
+
+fn elf(code: &[u8]) -> Vec<u8> {
+    let mut image = Image::new();
+    image.map_zero(ADDRESS, PAGE as u64, Prot::CODE);
+    image.write(ADDRESS, code).unwrap();
+
+    to_elf(&image, ADDRESS)
+}
+
+fn region(code: &[u8], args: &[&str]) -> Output {
+    let stop = ADDRESS + code.len() as u64 - 1;
+
+    image(&elf(code), stop, args)
+}
+
+fn image(bytes: &[u8], stop: u64, args: &[&str]) -> Output {
+    let mut child = command()
+        .args(["devirtualize", "/dev/stdin", "--start"])
+        .arg(format!("{ADDRESS:#x}"))
+        .arg("--stop")
+        .arg(stop.to_string())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(bytes).unwrap();
+    drop(input);
+
+    child.wait_with_output().unwrap()
+}
+
+fn sum(output: &str, extra: &[&str]) -> String {
+    let mut args = vec![
+        "--input",
+        "first=rdi+rcx",
+        "--input",
+        "second=rsi",
+        "--map",
+        "0x58000:4096",
+        "--register",
+        "rdx=0x58000",
+        "--output",
+        output,
+        "--set",
+        "first=0xffffffffffffffff",
+    ];
+    args.extend_from_slice(extra);
+    let response = region(ADD, &args);
+
+    assert!(response.status.success(), "{response:?}");
+    assert!(response.stderr.is_empty(), "{response:?}");
+
+    String::from_utf8(response.stdout).unwrap()
+}
+
+#[test]
+fn direct_input_and_every_verification_keep_exact_words_and_order() {
+    let checks = [
+        "--case",
+        "second=21, first=4",
+        "--check",
+        "second=1",
+        "--check",
+        "first=9",
+        "--check",
+        "first=0x10000000000001,second=0x7",
+        "--threads",
+        "3",
+    ];
+
+    let text = sum("total=@0x58000", &checks);
+    let result: Value = serde_json::from_str(&text).unwrap();
+    let digest = format!("{:x}", Sha256::digest(elf(ADD)));
+
+    assert_eq!(result["sha256"], digest);
+    assert_eq!(
+        result["setup"]["inputs"][0]["registers"],
+        json!(["rdi", "rcx"])
+    );
+    assert_eq!(result["setup"]["outputs"][0]["address"], "0x58000");
+    assert_eq!(result["setup"]["registers"]["rdx"], "0x58000");
+    assert_eq!(result["setup"]["maps"][0]["bytes"], 4096);
+    assert_eq!(result["coverage"], "all_words");
+    assert_eq!(result["verified_runs"], 5);
+    assert_eq!(result["outputs"][0]["value"], u64::MAX);
+    assert_eq!(result["cases"][0]["outputs"], json!([25]));
+    assert_eq!(result["checks"][0]["outputs"], json!([0]));
+    assert_eq!(result["checks"][1]["outputs"], json!([9]));
+    assert_eq!(
+        result["checks"][2]["outputs"],
+        json!([0x10_0000_0000_0008u64])
+    );
+    assert_eq!(
+        result["transfers"][0]["values"][0]["dependencies"],
+        json!(["first", "second"])
+    );
+}
+
+#[test]
+fn module_output_is_clean_and_the_local_report_escapes_guest_names() {
+    let name = "</template><script>bad()</script>=@0x58000";
+    let rust = sum(name, &["--source"]);
+    let javascript = sum(name, &["--source", "--language", "js"]);
+    let html = sum(name, &["--format", "html"]);
+
+    assert!(rust.starts_with("// Recovered with devirt"));
+    assert!(rust.contains("pub fn evaluate_named("));
+    assert!(javascript.contains("export const {"));
+    assert!(javascript.contains("evaluateNamed"));
+    assert!(html.contains("default-src 'none'"));
+    assert!(html.contains("id=\"workbench\""));
+    assert!(html.contains("&lt;/template&gt;&lt;script&gt;bad()"));
+    assert!(!html.contains("</template><script>bad()"));
+    assert!(!html.contains("<script src"));
+}
+
+#[test]
+fn large_text_reports_offer_full_detail_without_truncating_json() {
+    let output = "buffer=@0x58000:129";
+    let brief = sum(output, &["--format", "text"]);
+    let full = sum(output, &["--format", "text", "--full"]);
+    let data = sum(output, &["--format", "compact"]);
+    let json: Value = serde_json::from_str(&data).unwrap();
+
+    assert!(brief.contains("--full"));
+    assert!(!brief.contains("buffer[128]"));
+    assert!(full.contains("buffer[128]"));
+    assert_eq!(json["outputs"].as_array().unwrap().len(), 17);
+    assert_eq!(data.lines().count(), 1);
+}
+
+#[test]
+fn a_missed_holdout_rejects_the_export_before_writing_any_bytes() {
+    // When the argument is zero, bypass the copy into the output.
+    let code = [0x48, 0x85, 0xff, 0x74, 3, 0x48, 0x89, 0xf8, 0x90];
+    let mut args = vec![
+        "--input",
+        "value=rdi",
+        "--output",
+        "answer=rax",
+        "--strategy",
+        "guarded",
+        "--merge",
+        "0",
+        "--check",
+        "value=3",
+        "--source",
+    ];
+
+    let failed = region(&code, &args);
+    let reason = String::from_utf8(failed.stderr).unwrap();
+    assert_eq!(failed.status.code(), Some(1));
+    assert!(failed.stdout.is_empty());
+    assert!(reason.contains("no matching path"), "{reason}");
+    assert!(reason.contains("--check 1"), "{reason}");
+    assert!(reason.contains("--case"), "{reason}");
+
+    args.extend(["--case", "value=1"]);
+    let covered = region(&code, &args);
+
+    assert!(covered.status.success(), "{covered:?}");
+    assert!(
+        String::from_utf8(covered.stdout)
+            .unwrap()
+            .contains("pub fn evaluate(")
+    );
+}
+
+#[test]
+fn bad_combinations_and_budgets_fail_before_reading_any_image() {
+    let cases: &[&[&str]] = &[
+        &["--start", "0x20"],
+        &["--map", "0x20:2"],
+        &["--data", "0x18000=0x100:1"],
+        &["--raw-base", "12"],
+        &["--capture"],
+        &["--stdin", "unavailable"],
+        &["--start", "0", "--stop", "4", "--output", "value=rax+rcx"],
+        &["--start", "0", "--stop", "4", "--output", "value=rax:9"],
+        &["--source", "--format", "json"],
+        &["--language", "javascript"],
+        &["--limit", "0"],
+        &["--paths", "0"],
+        &["--path-limit", "0"],
+        &["--threads", "0"],
+        &["--case", "x=4,"],
+    ];
+
+    for args in cases {
+        let response = command()
+            .args(["run", "missing"])
+            .args(*args)
+            .output()
+            .unwrap();
+
+        assert_eq!(response.status.code(), Some(2), "{args:?} {response:?}");
+        assert!(response.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn malformed_inputs_are_diagnosed_before_startup() {
+    let target = "missing-startup-image";
+    let arguments = [
+        "run",
+        target,
+        "--start",
+        "0x10000",
+        "--stop",
+        "0x10004",
+        "--input",
+        "index=rdi:1",
+        "--output",
+        "value=rax",
+        "--capture",
+        "--format",
+        "compact",
+    ];
+
+    for (option, value, reason) in [
+        ("--set", "other=4", "no input"),
+        ("--set", "index=@Cargo.toml", "longer"),
+        ("--case", "index=0x100", "--case 1"),
+        ("--check", "index=256", "--check 1"),
+        ("--range", "index=2..=256", "8-bit range"),
+        ("--range", "other=0..=1", "no input word"),
+        ("--input", "copy=rdi", "an input twice"),
+    ] {
+        let output = command()
+            .args(arguments)
+            .args([option, value])
+            .output()
+            .unwrap();
+        let report: Value = serde_json::from_slice(&output.stderr).unwrap();
+        let message = report["error"].as_str().unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{report}");
+        assert!(output.stdout.is_empty());
+        assert!(message.contains(reason), "{option} {value}: {message}");
+        assert!(!message.contains(target), "{message}");
+    }
+}
+
+/// One executable PE section with an uninitialized tail. Leave the data
+/// directories empty because the region is independent of Windows startup.
+fn pe(code: &[u8]) -> Vec<u8> {
+    let mut image = vec![0; 1024];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    image[0x80..0x84].copy_from_slice(b"PE\0\0");
+    image[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    image[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+    image[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+
+    let optional = &mut image[0x98..0x188];
+    optional[..2].copy_from_slice(&0x20bu16.to_le_bytes());
+    optional[16..20].copy_from_slice(&0x8000u32.to_le_bytes());
+    optional[24..32].copy_from_slice(&0x10000u64.to_le_bytes());
+    optional[32..36].copy_from_slice(&4096u32.to_le_bytes());
+    optional[36..40].copy_from_slice(&512u32.to_le_bytes());
+    optional[56..60].copy_from_slice(&0x9000u32.to_le_bytes());
+    optional[60..64].copy_from_slice(&512u32.to_le_bytes());
+
+    let section = &mut image[0x188..0x1b0];
+    section[..5].copy_from_slice(b".text");
+    section[8..12].copy_from_slice(&872u32.to_le_bytes());
+    section[12..16].copy_from_slice(&0x8000u32.to_le_bytes());
+    section[16..20].copy_from_slice(&512u32.to_le_bytes());
+    section[20..24].copy_from_slice(&512u32.to_le_bytes());
+    section[36..40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+    image[512..512 + code.len()].copy_from_slice(code);
+
+    image
+}
+
+#[test]
+fn pe_and_headerless_code_share_the_elf_workflow() {
+    // Load a word at a supplied pointer and add an argument.
+    let code = [0x48, 0x8b, 0x06, 0x48, 0x01, 0xf8, 0x90];
+    let mut args = vec![
+        "--map",
+        "0x58000:4096",
+        "--register",
+        "rsi=0x58010",
+        "--data",
+        "0x58010=0x2a:2",
+        "--input",
+        "offset=rdi",
+        "--output",
+        "total=rax",
+        "--check",
+        "offset=0x1234",
+    ];
+    let stop = ADDRESS + code.len() as u64 - 1;
+    let native = region(&code, &args);
+    let windows = image(&pe(&code), stop, &args);
+    args.extend(["--raw-base", "0x18000"]);
+    let flat = image(&code, stop, &args);
+
+    for result in [native, windows, flat] {
+        assert!(result.status.success(), "{result:?}");
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+
+        assert_eq!(report["outputs"][0]["value"], 42);
+        assert_eq!(report["checks"][0]["outputs"], json!([0x125e]));
+        assert_eq!(report["setup"]["patches"][0]["bytes"], "2a00");
+    }
+}
+
+#[test]
+fn pe_sections_validate_extent_and_keep_their_own_permissions() {
+    let mut bytes = pe(&[0x90]);
+    let loaded = load_pe(&bytes).unwrap();
+
+    assert_eq!(loaded.prot(0x10000), Some(Prot::READ));
+    assert_eq!(loaded.prot(ADDRESS), Some(Prot::CODE));
+    assert_eq!(loaded.read(ADDRESS + 516, 4), Some(vec![0; 4]));
+    assert!(load_pe(&bytes[..1000]).is_err());
+
+    let beyond_image = 0xa000u32;
+    bytes[0x194..0x198].copy_from_slice(&beyond_image.to_le_bytes());
+
+    assert!(load_pe(&bytes).is_err());
+}

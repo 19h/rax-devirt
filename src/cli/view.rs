@@ -1,6 +1,8 @@
 //! A report is a heading, a few measurements and tables. Keep command
 //! semantics here so the terminal and HTML renderers agree.
 
+mod program;
+
 use super::args::{Command, InputValue};
 use devirt::slice::Follow;
 use serde_json::Value;
@@ -12,6 +14,21 @@ pub(super) struct View {
     pub note: String,
     pub stats: Vec<(&'static str, String)>,
     pub sections: Vec<Section>,
+    pub sources: Vec<(String, String)>,
+    pub seed: Option<Seed>,
+    pub row_limit: Option<usize>,
+}
+
+pub(super) struct Seed {
+    pub inputs: String,
+    pub outputs: String,
+    pub presets: Vec<Preset>,
+}
+
+pub(super) struct Preset {
+    pub label: String,
+    pub inputs: String,
+    pub outputs: String,
 }
 
 pub(super) struct Section {
@@ -98,6 +115,7 @@ pub(super) fn build(command: &Command, r: &Value) -> View {
         v.stat("Instructions", count(&r["instructions"]));
     }
     match command {
+        Command::Run(args) => program::build(&mut v, r, args.full),
         Command::List { .. } => catalog(&mut v, r),
         Command::Inspect(_) => inspect(&mut v, r),
         Command::Replay(replay) => {
@@ -302,10 +320,14 @@ fn inspect(v: &mut View, r: &Value) {
         ["Property", "Value"],
         [
             ["Manifest".into(), display(&r["manifest"])],
-            ["ELF".into(), display(&r["elf"])],
+            ["Image".into(), display(&r["elf"])],
             ["SHA-256".into(), display(&r["sha256"])],
         ],
     );
+    memory_setup(v, r);
+}
+
+fn memory_setup(v: &mut View, r: &Value) {
     v.table(
         "Memory maps",
         ["Address", "Bytes", "Purpose"],

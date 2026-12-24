@@ -26,7 +26,7 @@ use crate::cpu::Cpu;
 use crate::exec::Access;
 use crate::mem::{Denied, Image, Memory};
 use crate::micro::{Fault, Flag, Flow, Micro, Place, Reg, Tmp, Uop};
-use crate::term::{Graph, Node, Rom, TermId};
+use crate::term::{Graph, LeafId, Node, Rom, TermId};
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
@@ -54,6 +54,14 @@ pub struct Constraint {
     pub why: Why,
     pub term: TermId,
     pub value: u64,
+}
+
+/// Keep these address equalities for the audit without using them to
+/// specialize the rest of the computation. A caller that wants to relax
+/// them must account for every access that might observe the moving cell.
+pub(crate) struct DeferredAddress {
+    pub input: LeafId,
+    pub constraints: Vec<usize>,
 }
 
 /// When the machine follows more than the one path of this run. By default
@@ -172,6 +180,7 @@ pub struct Machine {
     /// Data accesses of the last instruction, in order.
     pub accesses: Vec<Access>,
     pub policy: Policy,
+    pub(crate) deferred: Option<DeferredAddress>,
     counts: Counts,
     pub(crate) fork: Option<Box<Fork>>,
     /// Where the run is to end, if that is an address.
@@ -215,6 +224,31 @@ pub enum InputError {
     },
 }
 
+/// Registers declared as copies of an input must agree on exactly the bits
+/// that are about to become symbolic. Their upper bits remain independent.
+pub(crate) fn register_input(
+    cpu: &Cpu,
+    name: &str,
+    registers: &[Reg],
+    width: u8,
+) -> Result<u64, InputError> {
+    let first = registers[0];
+    let mask = word::mask(width);
+    let value = cpu.reg(first) & mask;
+
+    for &other in &registers[1..] {
+        if cpu.reg(other) & mask != value {
+            return Err(InputError::Differ {
+                name: name.into(),
+                first,
+                other,
+            });
+        }
+    }
+
+    Ok(value)
+}
+
 impl Machine {
     pub fn new(image: Arc<Image>, cpu: Cpu) -> Machine {
         Machine {
@@ -224,6 +258,7 @@ impl Machine {
             step: 0,
             accesses: Vec::new(),
             policy: Policy::default(),
+            deferred: None,
             counts: Counts::default(),
             fork: None,
             stop: None,
@@ -282,6 +317,7 @@ impl Machine {
         self.graph = Graph::new(self.mem.image().clone());
         self.values.clear();
         self.constraints.clear();
+        self.deferred = None;
         self.facts.clear();
         self.news.clear();
         self.news_at = 0;
@@ -355,16 +391,9 @@ impl Machine {
         size: u8,
     ) -> Result<TermId, InputError> {
         let w = 8 * size;
-        let value = self.cpu.reg(regs[0]) & word::mask(w);
-        let differs = |r: &&Reg| self.cpu.reg(**r) & word::mask(w) != value;
-        if let Some(&other) = regs.iter().find(differs) {
-            return Err(InputError::Differ {
-                name: name.to_string(),
-                first: regs[0],
-                other,
-            });
-        }
+        let value = register_input(&self.cpu, name, regs, w)?;
         let input = self.input(name, w, value);
+
         for &reg in regs {
             let number = self.cpu.reg(reg);
             let whole = if w == 64 {
@@ -378,6 +407,7 @@ impl Machine {
             };
             self.regs[reg.0 as usize] = Some(whole);
         }
+
         Ok(input)
     }
 
@@ -487,13 +517,26 @@ impl Machine {
             self.decide();
         }
         let (step, pc) = (self.step, self.cpu.pc);
-        self.record(Constraint {
+        let constraint = Constraint {
             step,
             pc,
             why,
             term,
             value,
-        });
+        };
+
+        if let Some(address) = &mut self.deferred
+            && matches!(why, Why::LoadAddress | Why::StoreAddress)
+            && let Node::Leaf { leaf, .. } = self.graph.node(term)
+            && leaf == address.input
+        {
+            address.constraints.push(self.constraints.len());
+            self.constraints.push(constraint);
+
+            return;
+        }
+
+        self.record(constraint);
     }
 
     fn record(&mut self, whole: Constraint) {

@@ -2,9 +2,12 @@
 
 mod args;
 mod catalog;
+mod changes;
 mod commands;
+mod region;
 mod render;
 mod view;
+mod workflow;
 
 use args::{Cli, Command, Format};
 use clap::{CommandFactory, Parser};
@@ -25,8 +28,7 @@ pub fn run() -> ExitCode {
         Format::Auto => Format::Json,
         other => other,
     };
-    let human = matches!(format, Format::Text | Format::Html);
-    let report = match cli.command.run(human) {
+    let report = match cli.command.run(format) {
         Ok(value) => value,
         Err(error) => {
             if cli.format == Format::Compact {
@@ -61,6 +63,12 @@ fn write_report(
     format: Format,
     color: bool,
 ) -> io::Result<()> {
+    if let Command::Run(options) = command
+        && options.source
+    {
+        return workflow::source(out, report);
+    }
+
     match format {
         Format::Text | Format::Html => {
             let view = view::build(command, report);

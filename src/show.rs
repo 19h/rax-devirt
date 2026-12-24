@@ -161,12 +161,61 @@ pub fn line(g: &Graph, t: TermId) -> String {
 /// That a term has a value, on one line. A term of one bit is a condition that
 /// holds or does not.
 pub fn equation(g: &Graph, t: TermId, value: u64) -> String {
-    let whole = match (g.width(t), value) {
-        (1, 0) => View::not(g, t),
-        (1, _) => View::of(g, t),
-        _ => View::Is(t, value),
-    };
+    let whole = equation_view(g, t, value);
+
     joined(print(g, whole))
+}
+
+fn equation_view(graph: &Graph, term: TermId, value: u64) -> View {
+    match (graph.width(term), value) {
+        (1, 0) => View::not(graph, term),
+        (1, _) => View::of(graph, term),
+        _ => View::Is(term, value),
+    }
+}
+
+/// Show the last two operations on each incoming edge, naming earlier work
+/// by its slot in the transfer. Keep the same precedence and width notation
+/// as full expressions without allocating scratch space for the whole graph.
+pub(crate) fn preview(graph: &Graph, term: TermId, expected: Option<u64>, slots: &[u32]) -> String {
+    let whole = match expected {
+        Some(value) => equation_view(graph, term, value),
+        None => View::of(graph, term),
+    };
+    let mut operands = Vec::new();
+    whole.for_each_child(|child| operands.push(child));
+    operands.sort_unstable();
+    operands.dedup();
+
+    let mut texts = FxHashMap::default();
+
+    for operand in operands {
+        let view = View::of(graph, operand);
+
+        view.for_each_child(|child| {
+            if texts.contains_key(&child) {
+                return;
+            }
+
+            let text = match graph.node(child) {
+                leaf @ (Node::Const { .. } | Node::Leaf { .. }) => {
+                    expression(graph, View::Node(leaf), &texts)
+                }
+                _ => Text {
+                    text: format!("v{}", slots[child.index()]),
+                    tie: Tie::Atom,
+                    says_width: true,
+                },
+            };
+
+            texts.insert(child, text);
+        });
+
+        let text = expression(graph, view, &texts);
+        texts.insert(operand, text);
+    }
+
+    expression(graph, whole, &texts).text
 }
 
 fn joined(mut lines: Vec<String>) -> String {

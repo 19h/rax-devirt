@@ -22,6 +22,7 @@
   }
 }
 * { box-sizing: border-box }
+[hidden] { display: none !important }
 body { margin: 0; background: var(--bg); color: var(--ink) }
 main { width: min(1120px, 92%); margin: 0 auto; padding: 2rem 0 }
 header, .brand, .bar:not([hidden]), summary { display: flex; align-items: center; gap: .75rem }
@@ -34,10 +35,10 @@ header span, dt, th, label { font-size: .74rem; font-weight: 670; letter-spacing
 header span { color: var(--accent) }
 h1 { margin: 2rem 0 .45rem; line-height: 1.14; letter-spacing: -.045em; font-size: clamp(2rem, 5vw, 3rem); overflow-wrap: anywhere }
 p { max-width: 76ch; color: var(--muted); margin: .5rem 0 1.5rem; overflow-wrap: anywhere }
-dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); margin: 1.6rem 0 .75rem; gap: .75rem }
+dl { display: flex; flex-wrap: wrap; margin: 1.6rem 0 .75rem; gap: .75rem }
 dl div, details { background: var(--paper); border: 1px solid var(--line); border-radius: .75rem }
-dl div { padding: 1rem 1.2rem }
-dd { font-size: 1.4rem; letter-spacing: -.035em; font-weight: 630; font-variant-numeric: tabular-nums; margin: .25rem 0 0; overflow-wrap: anywhere }
+dl div { flex: 1 1 132px; padding: 1rem }
+dd { font-size: clamp(1.14rem, 1.78vw, 1.4rem); letter-spacing: -.035em; font-weight: 630; font-variant-numeric: tabular-nums; margin: .25rem 0 0; overflow-wrap: anywhere }
 .bar { padding: .8rem 0; position: sticky; top: 0; background: var(--bg); z-index: 1 }
 input, button { background: var(--paper); color: inherit; border: 1px solid var(--line); font: inherit; font-size: .9rem; padding: .55rem .85rem; border-radius: .5rem }
 input { flex: 1; min-width: 0 }
@@ -57,9 +58,10 @@ td, th { padding: .7rem 1.2rem; border-top: 1px solid var(--line); vertical-alig
 td { font: .88rem/1.6 ui-monospace, "SFMono-Regular", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 6rem }
 td:first-child { color: var(--accent); font-weight: 550 }
 footer { margin-top: 2rem }
+
 @media (max-width: 640px) {
   main { padding: 1rem 0 }
-  dl { grid-template-columns: repeat(2, 1fr) }
+  dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)) }
   dl div:last-child:nth-child(odd) { grid-column: 1 / -1 }
   .bar:not([hidden]) { flex-wrap: wrap; gap: .4rem }
   .bar label, small { display: none }

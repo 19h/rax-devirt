@@ -35,7 +35,7 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `cpu`, `exec` | The registers as numbers. RAX's direct interpreter, one instruction at a time, with its memory accesses. |
 | `machine` | Executes a `Micro` on numbers and terms at once and records what the path depends on. |
 | `lockstep` | Runs a machine beside RAX. After every instruction all registers, flags and accesses must be the same. |
-| `fixture` | A program to run, from a TOML file and an ELF file with a known hash. |
+| `fixture` | A prepared machine state from a declaration and a hash-checked image. Fixed-address ELF, PE32+ and headerless x86-64 regions share setup and validation. |
 | [`replay`](src/replay.rs) | Checked replay of a prepared fixture with owned results and typed errors. |
 | [`cli`](src/cli/mod.rs) | Argument parsing, fixture lookup, reports and terminal or HTML output for the binary. |
 | `segment` | The effect of a stretch of a program from a state in which some places are variables. |
@@ -45,6 +45,7 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `slice` | Walks a recording backwards, bit by bit, and tests what it kept by running it again. |
 | `divide` | Recognises a multiplication by a reciprocal as a division, with an integer proof. |
 | `formula` | One run with all inputs as variables, table loads kept as lookups and short branches merged, and what it assumes. Tests the result against RAX on other inputs and asks z3 about each assumption. |
+| [`devirtualize`](src/devirtualize.rs) | Chooses a strategy, joins checked paths, lowers live values and checks the resulting program against fresh replays. The owned [program](src/devirtualize/program.rs) supplies evaluation, inspection and [standalone exports](src/devirtualize/source.rs). |
 | `detect` | Finds the primitives and dispatchers of an engine from such a run, by how its calls behave. |
 | `show` | Terms as text. |
 | `capture` | Runs a whole Linux program in RAX up to an address and writes its memory and registers as a fixture. |
@@ -167,6 +168,60 @@ it changed becomes a variable and everything starts again. z3 is asked for
 values that no known path covers. They are run, and give another path, until
 there are none. So the paths describe every run, not only the ones made.
 
+**Recovery.** [`devirtualize`](src/devirtualize.rs) receives a prepared fixture
+and options. It validates widths, initial register copies, search ranges and
+additional input vectors. Selection in automatic mode uses the symbolic
+decisions, periodicity, input ranges and table reads of the seed. It can keep
+a checked path if exploration exceeds its budget or encounters an unsupported
+alternative. An execution disagreement or invalid term audit is fatal.
+An explicit strategy bypasses automatic selection. Only a case may extend
+the program. Checks are held out. Every requested output word must agree with
+a new concrete replay, including when a complete model was found.
+
+**Joined paths.** The [schedule](src/devirtualize/join/schedule.rs) uses a
+reference order of decisions and recent instruction and data addresses to
+choose where to attempt a join. An input near a declared upper bound can
+expose more decisions than the seed. The order influences cost and coverage
+only. Re-execution locates the common suffix before the decision. At a shared
+instruction boundary the [frame](src/devirtualize/join/frame.rs) preserves
+every symbolic place and every difference in registers, flags and memory.
+Selections use the incoming path predicates. Each alternative witness is
+evaluated in the graph and drives a checked execution. At each split a
+reachable input must take a recovered edge. Otherwise the program rejects
+it. A reported joined step is based on the longest predecessor at each join,
+so it can exceed the instruction count of the seed.
+
+**Coverage.** A transfer selects all its next values in parallel. Entry is
+block zero. A missing destination means return. `all_words` covers the input
+widths under the recorded initial state and machine assumptions. A joined
+program can claim `declared_ranges` only if z3 finds the negation of each
+guard unsatisfiable within the ranges. A simplified guard must also be
+equivalent without range assumptions. A timeout leaves the original test in
+place. `guarded` programs check for a covered path at runtime. Loops consume
+the recorded instruction cost per transition and can still fail to terminate
+within that budget. Exhaustive transition search does not prove termination.
+
+**A private cell.** [Scoped recovery](src/model/window.rs) can replace one
+exact address with a checked interval on a uniform writable data page. Only
+a direct 64-bit input qualifies. The page must be separate from memory
+inputs and outputs. The original address constraints survive the lockstep
+audit. A second count of every overlapping access must match the deferred
+accesses, and the widest access must fit at every permitted address. No
+other access may touch the page, including any access from a loop head.
+All page words are potential state at the head and must be dead there.
+The interval is a runtime guard. Ordinary `model::recover` never opts in.
+
+**Portable evaluation.** A [lowering pass](src/devirtualize/lower.rs)
+walks the live graph in topological order. Only initial table bytes in the
+union of bounded lookup regions are copied. Positions and operation widths
+are independent of names. The listing reports direct data dependencies
+separately from guard dependencies. Small Rust transfers use direct
+expressions. Large transfers and the JavaScript module use a dictionary
+of word operations with encoded operand positions. No guest instruction
+decoder, solver or executable is required at evaluation time. The offline
+report tests the exported evaluator on the seed in a worker before enabling
+interactive predictions.
+
 **Trails.** A trail holds the decisions of one run and a formula for each output.
 The formulas hold for every input for which all decisions fall the same way.
 `turn` looks for an input that agrees with all earlier decisions and differs in
@@ -258,8 +313,17 @@ question must not depend on the machine.
 
 ## Known limits
 
-- One loop. A sample input has to go round it at least twice, always on the same
-  path or in a repeating pattern. Nested loops are not cut.
+- One loop cut. A trace must repeat its body or a pattern of paths. If the
+  seed skips it, `run` can use a bounded prefix from an alternate witness.
+  The original `recover` command still needs the loop in the seed. Nested
+  loops can be unrolled within budgets.
+- The caller supplies the region, initial state and observations. Direct PE
+  loading uses the preferred image base and maps headers and sections.
+  Windows loader work, imports, relocation and system calls are outside its
+  contract. A raw image has only its supplied base and bytes.
+- Joined exploration and merged short branches are bounded. Symbolic table
+  computations can remain large and guarded. An uncovered input has no
+  predicted result even if the seed and every check passed.
 - Not translated: VEX, EVEX and XOP, x87, string instructions, CMPXCHG and other
   atomic read-modify-write operations, SHLD and SHRD on 16 bits in memory with a
   count that may exceed 16, near branches with 66h, MOVSXD without REX.W.
@@ -318,6 +382,9 @@ ptrace, takes 20 seconds, and depends on the processor. `NATIVE_SEED` and
 | `tests/native.rs` (ignored by default) | Translations against the processor |
 | `tests/replay.rs` | Recorded instruction counts and results of six fixtures, and planted faults |
 | [`tests/interface.rs`](tests/interface.rs) | Replay API, input validation, catalog failures, CLI streams, output formats, capture destination checks, short names and ordered overrides |
+| [`tests/workflow.rs`](tests/workflow.rs) | Synthetic ELF, PE and flat programs without a catalog, ordered checks, precise words, HTML escaping, rejected arguments and clean standalone output |
+| [`devirtualize::tests`](src/devirtualize/tests.rs) | Joined state and guards, early validation, address bounds and aliases, alternate loop discovery, tables, held-out checks and compilation of the exported Rust module |
+| [`devirtualize::tests::export`](src/devirtualize/tests/export.rs) | Standalone evaluator checks on loops, lookup data, rejected inputs and boundary cases of each word operation. The JavaScript check needs Node.js and is ignored by default |
 | `tests/recover.rs` | Fibonacci and factorial for every input, with altered specifications that must fail and counterexamples that are replayed in RAX |
 | `tests/pairs.rs` | Random pairs of instructions, where the second uses what the first one wrote |
 | `tests/checkout.rs` | The order program in three fixtures: 30 orders, 84 predicted fields of held-out orders, the same formulas and decisions in all builds, both sides of every decision, the credit rule with 39 probes, slices, and altered formulas that must fail |

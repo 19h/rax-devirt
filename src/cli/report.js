@@ -4,7 +4,7 @@ if (bar) {
   const filter = bar.querySelector('input');
   const output = bar.querySelector('output');
   const toggle = bar.querySelector('button');
-  const sections = Array.from(document.querySelectorAll('details'), element => ({
+  const sections = Array.from(document.querySelectorAll('.records'), element => ({
     element,
     title: element.querySelector('summary').firstChild.textContent.toLowerCase(),
     count: element.querySelector('summary span'),
@@ -39,10 +39,19 @@ if (bar) {
   }
   toggle.addEventListener('click', () => {
     const expand = !sections.some(s => !s.element.hidden && s.element.open);
-    for (const s of sections) if (!s.element.hidden) s.element.open = expand;
+    for (const section of sections) {
+      if (!section.element.hidden) {
+        section.element.open = expand;
+      }
+    }
+
     button();
   });
-  for (const s of sections) s.element.addEventListener('toggle', button);
+
+  for (const section of sections) {
+    section.element.addEventListener('toggle', button);
+  }
+
   filter.addEventListener('input', refresh);
   bar.hidden = false;
   refresh();
