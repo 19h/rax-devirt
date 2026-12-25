@@ -1,6 +1,6 @@
 # devirt
 
-Recover a reusable program from an x86-64 region and check its outputs against
+Recover a reusable program from an x86 region and check its outputs against
 RAX. Give `devirt run` an image and a description of the region, or use an
 existing manifest. The captured checkout below ships with its input and image.
 
@@ -61,7 +61,7 @@ Use the **same command** with one of these output options.
 | `--flow` | Just the pseudocode, suitable for reading or piping |
 | `--cfg` | The recovered control-flow graph in Graphviz DOT. Pipe it to `dot -Tsvg` for an SVG |
 | `--trace` | Follow the seed line by line with actual values. Use `--trace=N` to change the 4,096-step display limit |
-| `--guest-cfg` | Graphviz DOT for the actual x86-64 blocks and edges visited by the seed |
+| `--guest-cfg` | Graphviz DOT for the actual x86 blocks and edges visited by the seed |
 | `--format html` | A self-contained report with code, an interactive graph, checked traces and a guest block explorer |
 | `--source` | A standalone Rust module. Redirect stdout to a `.rs` file |
 | `--source --language js` | A standalone ES module. Redirect stdout to a `.mjs` file |
@@ -93,7 +93,7 @@ loop counts. The slider follows the displayed trace in either direction.
 The report keeps up to 4,096 steps per run, sharing a 65,536-step limit
 across runs. Counts and output checks include the entire execution.
 
-**Guest blocks** follows the x86-64 execution of the seed. Search for a
+**Guest blocks** follows the x86 execution of the seed. Search for a
 block or address, filter to control guard sites and follow predecessors
 and successors. Each edge carries its observed count. A missing edge may
 run on another input. This graph can include interpreter dispatch, calls
@@ -120,16 +120,20 @@ devirt run "$image" --start "$entry" --stop "$stop" \
   -s left=5 -s right=8 --check left=11,right=4 --format text
 ```
 
-- Load a fixed-address x86-64 ELF, PE32+ at its preferred base, or flat code
-  with `--raw-base ADDRESS`. The PE loader maps sections and headers. Supply
+- Load a fixed-address x86-64 ELF, i386 PE32 or x86-64 PE32+ at its preferred
+  base, or flat x86-64 code with `--raw-base ADDRESS`.
+  The PE loader maps sections and headers. Supply
   any required process state yourself. Windows startup and imports are outside
   this loader's scope.
 - Use `-` as the target to pipe image bytes directly to `run` with `--start`
   or `--layout`. Close the input stream after sending the image. This works
-  for flat bytes, ELF, PE32+ and Linux ELF startup.
+  for flat bytes, ELF, both PE formats and Linux ELF startup.
 - Use `NAME=REG[:BYTES]`, `NAME=REG+REG[:BYTES]` for copies of one input, or
-  `NAME=@ADDRESS[:BYTES]` for memory. Widths default to eight **bytes**. Copies
-  must agree in the declared low bytes after applying `-s`. Large memory places
+  `NAME=@ADDRESS[:BYTES]` for memory. The CLI accepts `eax` through `edi` as
+  four-byte locations, including `esp` and `ebp`. Other locations default to
+  eight **bytes**. In a manifest use the full lane name and size, such as
+  `reg = ["rax"]` and `size = 4` for EAX. Copies must agree in the declared
+  low bytes after applying `-s`. Large memory places
   split into little-endian words named by byte offset, such as `buffer[8]`.
 - `--map ADDRESS:BYTES` adds zeroed data pages. `--data ADDRESS=NUMBER[:BYTES]`
   initializes mapped bytes. Use `--register NAME=VALUE` and `--rflags VALUE`
@@ -143,6 +147,24 @@ devirt run "$image" --start "$entry" --stop "$stop" \
 - For a repeatable, hash-checked setup, pass the TOML file itself as the target.
   The manifest accepts either `image` or `elf` as its image path. All names,
   locations, initial values and declared ranges come from the supplied setup.
+
+### Reading a 32-bit PE region
+
+The PE headers select the execution mode automatically. For a self-contained
+region with an input in EAX and its result in EDX, supply the virtual addresses
+of the first instruction and the exclusive stop.
+
+```sh
+target/release/devirt run "$IMAGE" --start "$START" --stop "$STOP" \
+  --input x=eax --output result=edx -s x=5 --check x=11 --pseudocode
+```
+
+For code that needs a stack, map free memory and set ESP, for example
+`--map 0x700000:0x10000 --register esp=0x70fff0`. Supply the state the region
+expects at entry. The loader leaves uninitialized sections zero-filled and
+does not run Windows startup, resolve imports or initialize TLS. The i386
+lifter rejects 16-bit addressing. The interpreter checks each translated
+instruction on the executed path.
 
 ### Coverage and verification
 

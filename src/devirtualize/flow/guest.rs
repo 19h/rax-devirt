@@ -1,4 +1,4 @@
-//! Observed x86-64 control flow for a concrete seed. Every edge records a
+//! Observed x86 control flow for a concrete seed. Every edge records a
 //! transition that actually ran. An unseen target says nothing about reachability.
 
 mod record;

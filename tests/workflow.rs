@@ -3,7 +3,7 @@
 
 use devirt::capture::to_elf;
 use devirt::fixture::load_pe;
-use devirt::mem::{Image, PAGE, Prot};
+use devirt::mem::{Image, PAGE, Prot, X86Mode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -618,24 +618,36 @@ fn malformed_inputs_are_diagnosed_before_startup() {
 /// One executable PE section with an uninitialized tail. Leave the data
 /// directories empty because the region is independent of Windows startup.
 fn pe(code: &[u8]) -> Vec<u8> {
+    pe_image(code, X86Mode::Long)
+}
+
+fn pe_image(code: &[u8], mode: X86Mode) -> Vec<u8> {
+    let (machine, magic, size): (u16, u16, u16) = match mode {
+        X86Mode::I386 => (0x14c, 0x10b, 224),
+        X86Mode::Long => (0x8664, 0x20b, 240),
+    };
+    let table = 0x98 + usize::from(size);
     let mut image = vec![0; 1024];
     image[..2].copy_from_slice(b"MZ");
     image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
     image[0x80..0x84].copy_from_slice(b"PE\0\0");
-    image[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    image[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
     image[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
-    image[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+    image[0x94..0x96].copy_from_slice(&size.to_le_bytes());
 
-    let optional = &mut image[0x98..0x188];
-    optional[..2].copy_from_slice(&0x20bu16.to_le_bytes());
+    let optional = &mut image[0x98..table];
+    optional[..2].copy_from_slice(&magic.to_le_bytes());
     optional[16..20].copy_from_slice(&0x8000u32.to_le_bytes());
-    optional[24..32].copy_from_slice(&0x10000u64.to_le_bytes());
+    match mode {
+        X86Mode::I386 => optional[28..32].copy_from_slice(&0x10000u32.to_le_bytes()),
+        X86Mode::Long => optional[24..32].copy_from_slice(&0x10000u64.to_le_bytes()),
+    }
     optional[32..36].copy_from_slice(&4096u32.to_le_bytes());
     optional[36..40].copy_from_slice(&512u32.to_le_bytes());
     optional[56..60].copy_from_slice(&0x9000u32.to_le_bytes());
     optional[60..64].copy_from_slice(&512u32.to_le_bytes());
 
-    let section = &mut image[0x188..0x1b0];
+    let section = &mut image[table..table + 40];
     section[..5].copy_from_slice(b".text");
     section[8..12].copy_from_slice(&872u32.to_le_bytes());
     section[12..16].copy_from_slice(&0x8000u32.to_le_bytes());
@@ -645,6 +657,120 @@ fn pe(code: &[u8]) -> Vec<u8> {
     image[512..512 + code.len()].copy_from_slice(code);
 
     image
+}
+
+#[test]
+fn pe32_loop_wraps_at_32_bits_and_reads_memory() {
+    let code = [
+        0x03, 0x06, // add eax, [esi]
+        0x40, // inc eax
+        0x49, // dec ecx
+        0x75, 0xfc, // jnz inc
+        0x90,
+    ];
+    let args = [
+        "--map",
+        "0x58000:4096",
+        "--register",
+        "esi=0x58010",
+        "--register",
+        "ecx=3",
+        "--data",
+        "0x58010=7:4",
+        "--input",
+        "x=eax",
+        "--output",
+        "sum=eax",
+        "--check",
+        "x=0xffffffff",
+    ];
+    let bytes = pe_image(&code, X86Mode::I386);
+    let result = image(&bytes, ADDRESS + 6, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+
+    assert_eq!(report["outputs"][0]["value"], 10);
+    assert_eq!(report["checks"][0]["outputs"], json!([9]));
+}
+
+#[test]
+fn pe32_call_pushes_four_bytes_and_restores_esp() {
+    let code = [
+        0xe8, 1, 0, 0, 0,    // call function
+        0x90, // stop
+        0x03, 0x04, 0x24, // add eax, [esp]
+        0xc3, // ret
+    ];
+    let args = [
+        "--map",
+        "0x58000:4096",
+        "--register",
+        "rsp=0x59000",
+        "--input",
+        "x=rax:4",
+        "--output",
+        "sum=rax:4",
+        "--output",
+        "stack=rsp:4",
+        "--check",
+        "x=7",
+    ];
+    let bytes = pe_image(&code, X86Mode::I386);
+    let result = image(&bytes, ADDRESS + 5, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+
+    assert_eq!(
+        report["checks"][0]["outputs"],
+        json!([ADDRESS + 12, 0x59000])
+    );
+}
+
+#[test]
+fn pe32_pseudocode_uses_the_recovered_input() {
+    let bytes = pe_image(&[0x40, 0x90], X86Mode::I386);
+    let args = ["--input", "x=eax", "--output", "sum=eax", "--pseudocode"];
+    let result = image(&bytes, ADDRESS + 1, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let code = String::from_utf8(result.stdout).unwrap();
+
+    assert!(code.contains("return") && code.contains('x'), "{code}");
+    assert!(!code.contains("Instructions"), "{code}");
+}
+
+#[test]
+fn pe32_reports_invalid_registers_before_execution() {
+    let bytes = pe_image(&[0x40, 0x90], X86Mode::I386);
+
+    for (place, reason) in [
+        ("y=eax:8", "at most 4 bytes"),
+        ("y=rax", "at most 4 bytes"),
+        ("y=r8:4", "unavailable"),
+    ] {
+        let result = image(&bytes, ADDRESS + 1, &["--output", place]);
+        let error = String::from_utf8(result.stderr).unwrap();
+
+        assert!(!result.status.success());
+        assert!(error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn pe32_rejects_mismatched_headers_and_address_overflow() {
+    let mut bytes = pe_image(&[0x90], X86Mode::I386);
+    let mut loaded = load_pe(&bytes).unwrap();
+
+    assert_eq!(loaded.mode(), X86Mode::I386);
+    assert!(loaded.try_map_zero(1 << 32, 1, Prot::DATA).is_err());
+
+    bytes[0x98 + 28..0x98 + 32].copy_from_slice(&0xffff_f000u32.to_le_bytes());
+    assert!(load_pe(&bytes).err().unwrap().contains("address space"));
+
+    bytes[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    assert!(load_pe(&bytes).err().unwrap().contains("matching headers"));
 }
 
 #[test]

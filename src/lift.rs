@@ -14,8 +14,10 @@
 //! A translation reads every register first and writes each register and flag at
 //! most once, at the end. Loads and stores stay in program order.
 
+use crate::mem::X86Mode;
 use crate::micro::{External, Fault, Flag, Flow, Malformed, Micro, Place, Reg, Tmp, Transfer, Uop};
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp, mask};
+use rax::smir::lift::x86_64::X86LiftMode;
 use rax::smir::ops::{X86GprOperand, X86OpHint, X86StackFlagsKind};
 use rax::smir::{
     Address, ArchReg, CallTarget, Condition, ControlFlow, FlagSet, FlagUpdate, LiftContext,
@@ -45,11 +47,23 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, LiftError> {
 /// Translate the instruction at `pc`. `code` holds the bytes from there on, up
 /// to 15 of them.
 pub fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
+    translate_in(X86Mode::Long, pc, code)
+}
+
+/// Translate in the same execution mode as the guest interpreter.
+pub fn translate_in(mode: X86Mode, pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
     if code.is_empty() {
         return Err(LiftError::NoCode);
     }
+
+    let mut lifter = X86_64Lifter::new();
+
+    if mode == X86Mode::I386 {
+        lifter.set_mode(X86LiftMode::Mode32);
+    }
+
     let mut context = LiftContext::new(SourceArch::X86_64);
-    let lifted = X86_64Lifter::new()
+    let lifted = lifter
         .lift_insn(pc, code, &mut context)
         .map_err(|e| LiftError::Rax(e.to_string()))?;
     let len = lifted.bytes_consumed;
@@ -58,10 +72,15 @@ pub fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
     }
     let mut bytes = [0; 15];
     bytes[..len].copy_from_slice(&code[..len]);
-    let head = Head::parse(&code[..len]);
+    let head = Head::parse(&code[..len], mode);
+
+    if mode == X86Mode::I386 && head.prefixes.contains(&0x67) {
+        return unsupported("16-bit addressing in i386 mode");
+    }
+
     match *head.opcode {
         [] => return unsupported("prefixes without an opcode"),
-        [b, ..] if is_prefix(b) || b >> 4 == 4 => {
+        [b, ..] if is_prefix(b) || (mode == X86Mode::Long && b >> 4 == 4) => {
             return unsupported("a REX prefix that is not the last one");
         }
         // EVEX, VEX and XOP. They share operations with the instructions here
@@ -75,6 +94,7 @@ pub fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
     }
 
     let mut b = Build {
+        mode,
         pc,
         next: pc.wrapping_add(len as u64),
         ..Build::default()
@@ -135,11 +155,11 @@ enum Special {
 }
 
 impl Head<'_> {
-    fn parse(code: &[u8]) -> Head<'_> {
+    fn parse(code: &[u8], mode: X86Mode) -> Head<'_> {
         let n = code.iter().take_while(|&&b| is_prefix(b)).count();
         let operand16 = code[..n].contains(&0x66);
         let (rex, opcode) = match &code[n..] {
-            [rex @ 0x40..=0x4f, rest @ ..] => (*rex, rest),
+            [rex @ 0x40..=0x4f, rest @ ..] if mode == X86Mode::Long => (*rex, rest),
             rest => (0, rest),
         };
         Head {
@@ -214,6 +234,7 @@ enum FlagNow {
 /// A translation under construction.
 #[derive(Default)]
 struct Build {
+    mode: X86Mode,
     pc: u64,
     next: u64,
     ops: Vec<Uop>,
@@ -1863,6 +1884,34 @@ impl Build {
         Ok(self.bin(BinOp::Add, sum, disp))
     }
 
+    fn pointer_bytes(&self) -> u8 {
+        match self.mode {
+            X86Mode::I386 => 4,
+            X86Mode::Long => 8,
+        }
+    }
+
+    fn load_target(&mut self, addr: &Address) -> Result<Tmp, LiftError> {
+        let address = self.address(addr)?;
+        let target = self.load(address, self.pointer_bytes());
+
+        Ok(self.zext(target, 64))
+    }
+
+    fn push_return_address(&mut self) {
+        let bytes = self.pointer_bytes();
+        let bits = bytes * 8;
+        let stack = self.lane(Reg::RSP);
+        let stack = self.resize(stack, bits);
+        let delta = self.constant(bits, u64::from(bytes));
+        let updated = self.bin(BinOp::Sub, stack, delta);
+        let address = self.zext(updated, 64);
+        let back = self.constant(bits, self.next & mask(bits));
+
+        self.store(address, back);
+        self.set_lane(Reg::RSP, address);
+    }
+
     fn flow(&mut self, ops: &[SmirOp], flow: &ControlFlow) -> Result<(Flow, bool), LiftError> {
         let indirect = |target, kind| Flow::Indirect { target, kind };
         Ok(match flow {
@@ -1892,8 +1941,8 @@ impl Build {
                 (indirect(target, Transfer::Jump), false)
             }
             ControlFlow::IndirectBranchMem { addr } => {
-                let addr = self.address(addr)?;
-                let target = self.load(addr, 8);
+                let target = self.load_target(addr)?;
+
                 (indirect(target, Transfer::Jump), false)
             }
             ControlFlow::Call { target } => {
@@ -1904,32 +1953,34 @@ impl Build {
                         indirect(target, Transfer::Call)
                     }
                     CallTarget::IndirectMem(addr) => {
-                        let addr = self.address(addr)?;
-                        let target = self.load(addr, 8);
+                        let target = self.load_target(addr)?;
+
                         indirect(target, Transfer::Call)
                     }
                     _ => return unsupported(format!("call target {target:?}")),
                 };
                 // SMIR does not mention the return address.
-                let rsp = self.lane(Reg::RSP);
-                let eight = self.constant(64, 8);
-                let rsp = self.bin(BinOp::Sub, rsp, eight);
-                let back = self.constant(64, self.next);
-                self.store(rsp, back);
-                self.set_lane(Reg::RSP, rsp);
+                self.push_return_address();
+
                 (flow, true)
             }
             ControlFlow::Return => {
                 // The first operation loads the target.
                 let Some(OpKind::Load {
                     dst: target @ VReg::Virtual(_),
-                    width: MemWidth::B8,
+                    width,
                     ..
                 }) = ops.first().map(|op| &op.kind)
                 else {
                     return unsupported("a return that does not load its target first");
                 };
+
+                if size(*width)? != self.pointer_bytes() {
+                    return unsupported("return address width differs from execution mode");
+                }
+
                 let target = self.read(*target, 64)?;
+
                 (indirect(target, Transfer::Return), false)
             }
             other => {

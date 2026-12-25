@@ -1,4 +1,4 @@
-//! Recover and check a reusable program from a prepared x86-64 region.
+//! Recover and check a reusable program from a prepared x86 region.
 //!
 //! The automatic strategy examines the recorded control decisions and table
 //! reads. A small path space or a repeated decision can warrant a complete

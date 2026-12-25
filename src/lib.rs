@@ -1,4 +1,4 @@
-//! Recover computations from protected x86-64 code.
+//! Recover computations from protected x86 code.
 //!
 //! RAX executes the code and lifts each instruction to SMIR. This crate turns
 //! SMIR into a small closed instruction set, runs that beside RAX to check it,

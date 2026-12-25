@@ -123,7 +123,7 @@ impl Code {
             None => {
                 let mut bytes = [0; 15];
                 let n = mem.fetch(pc, &mut bytes);
-                let micro = lift::translate(pc, &bytes[..n])?;
+                let micro = lift::translate_in(mem.image().mode(), pc, &bytes[..n])?;
                 if mem.has_term(pc, micro.len as u64) {
                     return Err(What::SymbolicCode);
                 }

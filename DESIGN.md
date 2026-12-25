@@ -35,7 +35,7 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `cpu`, `exec` | The registers as numbers. RAX's direct interpreter, one instruction at a time, with its memory accesses. |
 | `machine` | Executes a `Micro` on numbers and terms at once and records what the path depends on. |
 | `lockstep` | Runs a machine beside RAX. After every instruction all registers, flags and accesses must be the same. |
-| `fixture` | A prepared machine state from a declaration and a hash-checked image. Fixed-address ELF, PE32+ and headerless x86-64 regions share setup and validation. |
+| `fixture` | A prepared machine state from a declaration and a hash-checked image. Fixed-address x86-64 ELF, i386 PE32, x86-64 PE32+ and headerless x86-64 regions share setup and validation. |
 | [`replay`](src/replay.rs) | Checked replay of a prepared fixture with owned results and typed errors. |
 | [`cli`](src/cli/mod.rs) | Argument parsing, fixture lookup, reports and terminal or HTML output for the binary. |
 | `segment` | The effect of a stretch of a program from a state in which some places are variables. |
@@ -47,7 +47,7 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `formula` | One run with all inputs as variables, table loads kept as lookups and short branches merged, and what it assumes. Tests the result against RAX on other inputs and asks z3 about each assumption. |
 | [`devirtualize`](src/devirtualize.rs) | Chooses a strategy, joins checked paths, lowers live values and checks the resulting program against fresh replays. The owned [program](src/devirtualize/program.rs) supplies evaluation, inspection and [standalone exports](src/devirtualize/source.rs). |
 | [`devirtualize::flow`](src/devirtualize/flow.rs) | Reconstructs and executes structured statements, builds a graph and links basic blocks to lines and branch counts. |
-| [`devirtualize::flow::guest`](src/devirtualize/flow/guest.rs) | Records the seed's x86-64 control flow during checked replay. |
+| [`devirtualize::flow::guest`](src/devirtualize/flow/guest.rs) | Records the seed's x86 control flow during checked replay. |
 | `detect` | Finds the primitives and dispatchers of an engine from such a run, by how its calls behave. |
 | `show` | Terms as text. |
 | `capture` | Runs a whole Linux program in RAX up to an address and writes its memory and registers as a fixture. |
@@ -68,6 +68,16 @@ builders](src/cli/commands.rs). Add the command's tables in
 HTML separate at the [rendering boundary](src/cli/render.rs). Use JSON for
 the complete machine report. The CLI keeps its original output-place encoding.
 The Rust API exposes the actual bytes and the named integers separately.
+
+**Execution mode.** The [PE loader](src/fixture/pe.rs) accepts matching i386
+and PE32 headers or matching AMD64 and PE32+ headers. [Image](src/mem.rs)
+owns the mode, so clones and checked replays retain it. ELF and flat images
+default to long mode. [Execution](src/exec.rs) uses RAX compatibility mode
+for i386, and [translation](src/lift.rs) selects the matching SMIR decoder.
+The same byte can be an increment in i386 and a REX prefix in long mode.
+The machine retains 64-bit lanes in both modes. In i386, memory-indirect
+near transfers read four bytes and calls push a four-byte return address.
+The [CLI tests](tests/workflow.rs) check both modes with synthetic images.
 
 **Machine.** Every number equals RAX's, or the run ends with an error. Nothing
 is promised for a run that is continued after a difference. Every term has that

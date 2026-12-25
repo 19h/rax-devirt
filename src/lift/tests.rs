@@ -368,7 +368,7 @@ impl Tally {
 }
 
 fn opcode_of(micro: &Micro) -> Vec<u8> {
-    let head = Head::parse(micro.code());
+    let head = Head::parse(micro.code(), X86Mode::Long);
     let n = match *head.opcode {
         [0x0f, 0x38 | 0x3a, ..] => 3,
         [0x0f, ..] => 2,
@@ -382,7 +382,7 @@ fn bit_scan_source(micro: &Micro, before: &Cpu, machine: &Machine) -> u64 {
     if let Some(load) = machine.accesses.first() {
         return load.value;
     }
-    let head = Head::parse(micro.code());
+    let head = Head::parse(micro.code(), X86Mode::Long);
     let rm = head.opcode.get(2).map_or(0, |m| m & 7) + 8 * (head.rex & 1);
     let w = match (head.rex & 8 != 0, head.operand16) {
         (true, _) => 64,
@@ -395,7 +395,7 @@ fn bit_scan_source(micro: &Micro, before: &Cpu, machine: &Machine) -> u64 {
 /// RAX computes the address of a bit string with an overflow if the bit offset
 /// is within 63 of the smallest number. Its checked build panics.
 fn overflows_in_rax(micro: &Micro, state: &Cpu) -> bool {
-    let head = Head::parse(micro.code());
+    let head = Head::parse(micro.code(), X86Mode::Long);
     match *head.opcode {
         [0x0f, 0xa3 | 0xab | 0xb3 | 0xbb, m, ..] if m >> 6 != 3 && head.rex & 8 != 0 => {
             let index = Reg::gpr((m >> 3 & 7) + 8 * (head.rex >> 2 & 1));
@@ -510,7 +510,7 @@ fn report(failures: Vec<BTreeMap<String, String>>) {
 }
 
 fn describe(micro: &Micro) -> String {
-    let head = Head::parse(micro.code());
+    let head = Head::parse(micro.code(), X86Mode::Long);
     let ext = head.opcode.get(1).map_or(0, |m| m >> 3 & 7);
     format!("{:02x?} /{ext} w{}", opcode_of(micro), head.rex >> 3 & 1)
 }

@@ -35,7 +35,7 @@ pub(super) fn html(out: &mut impl Write, flow: &Value, structured: bool) -> io::
         r#"<details id="guest-flow"{expanded}>
   <summary>Guest blocks<span>{total} · Seed only</span></summary>
   <div class="guest-content">
-    <p>These x86-64 edges ran on the checked seed. Select an address to follow it.
+    <p>These x86 edges ran on the checked seed. Select an address to follow it.
       Other inputs can take different edges.</p>
     <div class="guest-tools" hidden>
       <button type="button" id="guest-back" disabled>‹ Back</button>

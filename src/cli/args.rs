@@ -24,7 +24,7 @@ pub(super) enum Format {
     Html,
 }
 
-/// Devirtualize x86-64 regions and check the results against RAX.
+/// Devirtualize x86 regions and check the results against RAX.
 #[derive(Parser)]
 #[command(
     version,
@@ -193,7 +193,7 @@ pub(super) enum Language {
 #[command(mut_arg("manifest", |argument| argument
     .value_name("TARGET")
     .requires_if("-", "region")
-    .help("Fixture ID, TOML path, or x86-64 image with --start or --layout. Use - to pipe an image")))]
+    .help("Fixture ID, TOML path, or x86 image with --start or --layout. Use - to pipe an image")))]
 #[command(mut_arg("set", |argument| argument
     .help("Apply NAME=NUMBER or NAME=@FILE to the seed, in argument order")))]
 #[command(mut_arg("limit", |argument| argument.value_parser(clap::value_parser!(u64).range(1..))))]
@@ -209,7 +209,7 @@ pub(super) struct Run {
     /// Emit the control-flow graph as DOT. Oversized programs use the guest graph.
     #[arg(long)]
     pub cfg: bool,
-    /// Emit the x86-64 blocks and edges executed by the seed as Graphviz DOT.
+    /// Emit the x86 blocks and edges executed by the seed as Graphviz DOT.
     #[arg(long)]
     pub guest_cfg: bool,
     /// Follow the seed through the pseudocode. Keep the first 4096 steps by
@@ -278,9 +278,9 @@ pub(super) struct Run {
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("region").args(["start", "layout"])))]
-#[command(next_help_heading = "Direct x86-64 input")]
+#[command(next_help_heading = "Direct x86 input")]
 pub(super) struct Direct {
-    /// Start a region at this address in an ELF, PE32+ or flat image.
+    /// Start a region at this address in an x86-64 ELF, i386 PE32, PE32+ or flat x86-64 image.
     #[arg(long, visible_alias = "entry", value_parser = number, requires_all = ["stop", "output"])]
     pub start: Option<u64>,
     /// Exclusive end address of the region.
@@ -289,7 +289,7 @@ pub(super) struct Direct {
     /// Name an input. Use REG+REG for mirrors or @ADDRESS for memory.
     #[arg(long, value_name = "NAME=LOCATION[:BYTES]", value_parser = place, requires = "start")]
     pub input: Vec<Place>,
-    /// Name an output in a register or at @ADDRESS. The default width is 8 bytes.
+    /// Name an output in a register or at @ADDRESS. Use eax for 4 bytes or rax for 8.
     #[arg(long, value_name = "NAME=LOCATION[:BYTES]", value_parser = output, requires = "start")]
     pub output: Vec<Place>,
     /// Reuse only the start, stop and input/output declarations of a manifest.
@@ -304,7 +304,7 @@ pub(super) struct Direct {
     /// Map zeroed data pages covering the specified byte range.
     #[arg(long, value_name = "ADDRESS:BYTES", value_parser = mapping, requires = "region")]
     pub map: Vec<Region>,
-    /// Initialize a mapped little-endian word. The default width is 8 bytes.
+    /// Initialize a mapped little-endian word. Use eax for 4 bytes or rax for 8.
     #[arg(long, value_name = "ADDRESS=NUMBER[:BYTES]", value_parser = data, requires = "region")]
     pub data: Vec<Patch>,
     /// Initial flag register for a direct start.
@@ -445,7 +445,18 @@ fn split(text: &str) -> Result<(&str, &str), String> {
     Ok((name, value))
 }
 
+fn dword_register(text: &str) -> Option<Reg> {
+    let name = text.to_ascii_lowercase();
+    let suffix = name.strip_prefix('e')?;
+
+    Reg::from_name(&format!("r{suffix}")).filter(|reg| reg.0 <= Reg::RDI.0)
+}
+
 fn register_name(text: &str) -> Result<String, String> {
+    if let Some(reg) = dword_register(text) {
+        return Ok(reg.to_string());
+    }
+
     if Reg::from_name(text).is_none_or(|reg| reg == Reg::SYSTEM_FLAGS) {
         return Err(format!("unknown register {text:?}"));
     }
@@ -455,8 +466,13 @@ fn register_name(text: &str) -> Result<String, String> {
 
 fn register(text: &str) -> Result<(String, u64), String> {
     let (name, value) = split(text)?;
+    let value = number(value)?;
 
-    Ok((register_name(name)?, number(value)?))
+    if dword_register(name).is_some() && value > u64::from(u32::MAX) {
+        return Err(format!("{value:#x} does not fit {name}"));
+    }
+
+    Ok((register_name(name)?, value))
 }
 
 fn range(text: &str) -> Result<(String, RangeInclusive<u64>), String> {
@@ -537,6 +553,14 @@ fn place(text: &str) -> Result<Place, String> {
     if let Some(address) = at.strip_prefix('@') {
         place.mem = Some(number(address)?);
     } else {
+        if at.split('+').any(|name| dword_register(name).is_some()) {
+            if !location.contains(':') {
+                place.size = 4;
+            } else if size > 4 {
+                return Err("a 32-bit register holds at most 4 bytes".into());
+            }
+        }
+
         if size > 8 {
             return Err("a register holds at most 8 bytes".into());
         }

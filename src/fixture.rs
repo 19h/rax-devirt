@@ -13,7 +13,7 @@ pub use pe::load_pe;
 
 use crate::cpu::Cpu;
 use crate::machine::{InputError, Machine};
-use crate::mem::{Denied, Image, PAGE, Prot};
+use crate::mem::{Denied, Image, PAGE, Prot, X86Mode};
 use crate::micro::{Flag, Reg};
 use crate::term::TermId;
 use crate::word;
@@ -257,7 +257,7 @@ impl Fixture {
         Self::from_bytes(manifest, path, &elf)
     }
 
-    /// Prepare a region from x86-64 ELF or PE32+ bytes. This includes Linux
+    /// Prepare a region from x86-64 ELF, PE32+ or i386 PE32 bytes. This includes Linux
     /// captures held in memory. Hash and setup validation are the same as
     /// for a file-backed fixture. The path is used in diagnostics.
     pub fn from_bytes(manifest: Manifest, path: &Path, bytes: &[u8]) -> Result<Self, FixtureError> {
@@ -304,6 +304,10 @@ impl Fixture {
 
         let mut image = load(bytes).map_err(|what| invalid(&image_path, what))?;
 
+        if image.mode() == X86Mode::I386 && manifest.start.max(manifest.stop) > u32::MAX.into() {
+            return Err(invalid(path, "region boundaries exceed i386 address space"));
+        }
+
         for region in &manifest.map {
             image
                 .try_map_zero(region.start, region.len, Prot::DATA)
@@ -334,6 +338,13 @@ impl Fixture {
 
         for (name, &value) in &manifest.registers {
             let register = register(name).map_err(|error| invalid(path, error))?;
+
+            if image.mode() == X86Mode::I386 {
+                let bytes = (64 - value.leading_zeros()).div_ceil(8);
+
+                check_i386_register(register, u64::from(bytes))
+                    .map_err(|error| invalid(path, error))?;
+            }
 
             cpu.set(register, value);
         }
@@ -566,7 +577,11 @@ impl Place {
         }
 
         for reg in &self.reg {
-            register(reg)?;
+            let register = register(reg)?;
+
+            if image.is_some_and(|image| image.mode() == X86Mode::I386) {
+                check_i386_register(register, self.size)?;
+            }
         }
 
         if let Some(at) = self.mem {
@@ -713,6 +728,21 @@ impl Place {
         }
         Ok(out)
     }
+}
+
+fn check_i386_register(reg: Reg, bytes: u64) -> Result<(), String> {
+    let extended_gpr = reg.is_gpr() && reg.0 > Reg::RDI.0;
+    let extended_vector = (Reg::xmm(8, 0).0..=Reg::xmm(15, 1).0).contains(&reg.0);
+
+    if extended_gpr || extended_vector {
+        return Err(format!("{reg} is unavailable in i386 mode"));
+    }
+
+    if bytes > 4 && (reg.is_gpr() || matches!(reg, Reg::FS_BASE | Reg::GS_BASE)) {
+        return Err(format!("{reg} holds at most 4 bytes in i386 mode"));
+    }
+
+    Ok(())
 }
 
 fn register(name: &str) -> Result<Reg, String> {

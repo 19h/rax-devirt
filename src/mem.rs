@@ -61,9 +61,18 @@ struct ImagePage {
     prot: Prot,
 }
 
+/// Instruction decoding and address width for a single image.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum X86Mode {
+    I386,
+    #[default]
+    Long,
+}
+
 /// The initial memory of a run.
 #[derive(Clone)]
 pub struct Image {
+    mode: X86Mode,
     pages: FxHashMap<u64, ImagePage>,
     zero: Arc<Bytes>,
 }
@@ -76,10 +85,19 @@ impl Default for Image {
 
 impl Image {
     pub fn new() -> Image {
+        Self::with_mode(X86Mode::Long)
+    }
+
+    pub fn with_mode(mode: X86Mode) -> Image {
         Image {
+            mode,
             pages: FxHashMap::default(),
             zero: Arc::new([0; PAGE]),
         }
+    }
+
+    pub fn mode(&self) -> X86Mode {
+        self.mode
     }
 
     /// Validate a span before allocating either its pages or its word schema.
@@ -103,6 +121,12 @@ impl Image {
     /// error says why.
     pub fn try_map_zero(&mut self, start: u64, len: u64, prot: Prot) -> Result<(), String> {
         let count = Self::page_count(start, len)?;
+
+        if self.mode == X86Mode::I386 && start + len > 1 << 32 {
+            return Err(format!(
+                "{len:#x} bytes at {start:#x} exceed i386 address space"
+            ));
+        }
 
         if count + self.pages.len() as u64 > MOST_PAGES {
             return Err(format!("{len:#x} bytes at {start:#x} are too much memory"));

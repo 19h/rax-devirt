@@ -1,14 +1,14 @@
 //! Map a PE at its preferred base for isolated, self-contained regions.
 //! No Windows loader, imports, relocations or TLS initialization are implied.
 
-use crate::mem::{Image, Prot};
+use crate::mem::{Image, Prot, X86Mode};
 use goblin::pe::header::{
-    COFF_MACHINE_X86_64, Header, PE_MAGIC, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
+    COFF_MACHINE_X86, COFF_MACHINE_X86_64, Header, PE_MAGIC, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
 };
-use goblin::pe::optional_header::MAGIC_64;
+use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, SectionTable};
 
-/// Load the headers and non-overlapping sections of an x86-64 PE32+ image.
+/// Load the headers and non-overlapping sections of an x86 PE32 or PE32+ image.
 /// Uninitialized virtual tails are zero. Refuse truncated contents or a
 /// section that extends outside the declared image.
 pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
@@ -16,17 +16,24 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
     let coff = header.coff_header;
     let optional = header.optional_header.ok_or("missing PE optional header")?;
 
-    if header.signature != PE_MAGIC
-        || coff.machine != COFF_MACHINE_X86_64
-        || optional.standard_fields.magic != MAGIC_64
-    {
-        return Err("expected an x86-64 PE32+ image".into());
+    if header.signature != PE_MAGIC {
+        return Err("invalid PE signature".into());
     }
+
+    let mode = match (coff.machine, optional.standard_fields.magic) {
+        (COFF_MACHINE_X86, MAGIC_32) => X86Mode::I386,
+        (COFF_MACHINE_X86_64, MAGIC_64) => X86Mode::Long,
+        _ => return Err("expected i386 PE32 or x86-64 PE32+ with matching headers".into()),
+    };
 
     let fields = optional.windows_fields;
     let base = fields.image_base;
     let headers = fields.size_of_headers as usize;
     let size = u64::from(fields.size_of_image);
+
+    if mode == X86Mode::I386 && base + size > 1 << 32 {
+        return Err("PE32 image exceeds i386 address space".into());
+    }
 
     if headers > bytes.len() || headers as u64 > size || base.checked_add(size).is_none() {
         return Err("invalid PE header or image size".into());
@@ -44,7 +51,7 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
         return Err("PE section table extends beyond the headers".into());
     }
 
-    let mut image = Image::new();
+    let mut image = Image::with_mode(mode);
     image.try_map_zero(base, headers as u64, Prot::READ)?;
     image
         .write(base, &bytes[..headers])

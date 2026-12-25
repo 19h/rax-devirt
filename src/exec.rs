@@ -1,4 +1,4 @@
-//! The executor: RAX's direct x86-64 interpreter, one instruction at a time.
+//! The executor: RAX's direct x86 interpreter, one instruction at a time.
 //!
 //! This is what every translation is checked against. It reports the registers
 //! after each step and every data access the step made. No code is compiled and
@@ -9,7 +9,7 @@
 //! runs from the same state are identical.
 
 use crate::cpu::Cpu;
-use crate::mem::{Image, PAGE};
+use crate::mem::{Image, PAGE, X86Mode};
 use crate::micro::Reg;
 use rax::cpu::{MemAccess, MemRecord, Registers, VCpu};
 use rax::timing::{ClockMode, TimingContext, TimingGuard};
@@ -88,6 +88,7 @@ impl Executor {
             at += n;
         }
         let mut cpu = X86UserCpu::new(&space);
+        cpu.set_compat(image.mode() == X86Mode::I386);
         cpu.vcpu_mut().set_mem_recording(true);
         let mut exec = Executor {
             cpu,
