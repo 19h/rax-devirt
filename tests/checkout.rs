@@ -3,9 +3,8 @@
 //! `devirt capture`, which needs neither.
 //!
 //! The orders and their quotes were recorded by earlier tools of this project,
-//! the quotes from the unprotected program (see fulfillment/README.md). The
-//! formulas are compared with the C++ source of the program, which appears only
-//! here.
+//! the quotes from the unprotected program. The formulas are compared with the
+//! C++ source of the program, which appears only here.
 
 use devirt::capture::Capture;
 use devirt::explore::{Explorer, Options, Side};

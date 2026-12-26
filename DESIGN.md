@@ -2,11 +2,11 @@
 
 A cleanroom reimplementation of this project's analysis in one Rust crate. RAX
 executes, decodes and lifts. z3 proves. Nothing here needs Python, iced-x86 or
-IDA at run time. Results and limits are in the [guide](../devirt.md#the-rust-crate),
-the sequence of work in the [log](../progress.md).
+IDA at run time. What it cannot do is listed under the [limits](#known-limits).
 
-RAX uses base commit `945cbb7e13c961a64ccf4802cde7c7ae8b9431da` in `../rax4`
-plus the accompanying working-tree changes to the Arm model and interpreter.
+RAX uses base commit `945cbb7e13c961a64ccf4802cde7c7ae8b9431da`, in the checkout
+that [Cargo.toml](Cargo.toml) names, plus the accompanying working-tree changes
+to the Arm model and interpreter.
 The base commit alone lacks the vector, exception and tag interfaces.
 The enabled features are `guest-x86_64`, `guest-arm`,
 `user-linux` and `user-darwin` and without the default ones. Crate `z3` `=0.25.0`
@@ -15,8 +15,8 @@ z3` prints the version).
 
 ## Rules
 
-- **Cleanroom.** The old `*.py`, `experiment/src/` and `blog/companion` stay
-  closed. The design comes from RAX's sources and the project's documents.
+- **Cleanroom.** The project's earlier implementations stay closed. The design
+  comes from RAX's sources and the project's documents.
   Documented answers appear only in tests. What belongs to one program (start,
   stop, inputs, stubs) is in its file under `fixtures/`, never in the code.
 - **File edits.** Files are changed with editing tools, not by shell commands:
@@ -675,20 +675,20 @@ question must not depend on the machine.
 
 ## Facts about RAX that the design depends on
 
-Paths are relative to `../rax4/crates`.
+Names in parentheses are RAX's crates and their modules.
 
 - `X86_64Lifter::lift_insn` returns operations, length and control flow
-  (`smir/src/lift/mod.rs`). A near CALL has no operation for the push. The
+  (`rax_smir::lift`). A near CALL has no operation for the push. The
   target of RET is the result of its first operation
-  (`smir/src/lift/x86_64/scalar/control_flow.rs`).
+  (`rax_smir::lift::x86_64::scalar::control_flow`).
 - `SmirInterpreter` is not used. It differs from the direct interpreter on BSF
   and BSR of 0, on the carry across INC and DEC, and on CALL and RET.
 - Accesses of x86 come from the direct interpreter's own records
-  (`isa/x86_64/src/memory/mod.rs`), which hold 8 bytes. A 16-byte move is two
+  (`rax_isa_x86_64::memory`), which hold 8 bytes. A 16-byte move is two
   records. The JIT is not compiled in.
-- RAX's user-mode thread for AArch64 (`user/cpu/src/aarch64.rs`) records no
+- RAX's user-mode thread for AArch64 (`rax_user_cpu::aarch64`) records no
   accesses and takes its counter from the host's time. So the executor drives
-  the core below it (`isa/arm/src/aarch64/cpu`), and only captures use the
+  the core below it (`rax_isa_arm::aarch64::cpu`), and only captures use the
   thread.
 - The AArch64 core does not check the alignment of an atomic or ordered access
   that crosses a page. The executor's memory does.
@@ -702,8 +702,8 @@ Paths are relative to `../rax4/crates`.
   FPSR.QC, and has no cryptography. Those instructions are decoded here, and only
   the interpreter is used for them.
 - Its processor signs with QARMA5 and faults when authentication fails
-  (`state/src/arm/aarch64/pauth`). The profile for Darwin programs is
-  `apple_arm64_config` (`user/darwin/src/arch.rs`).
+  (`rax_state::arm::aarch64::pauth`). The profile for Darwin programs is
+  `apple_arm64_config` (`rax_user_darwin::arch`).
 - `DarwinConfig::embedded` with `select_native_runtime` is the closed sandbox with
   this Mac's libraries. `A64UserCpu::run_observed_pc` shows each address before it
   is executed, which is how a capture stops.
@@ -712,8 +712,8 @@ Paths are relative to `../rax4/crates`.
   while RAX keeps the B keys on for them. Addresses of programs have 47 bits and
   not 48. CNTFRQ_EL0 is 1 GHz and not 24 MHz. Exclusive accesses can be unaligned
   within 16 bytes, where RAX and the translation fault.
-- Defects are listed in the findings [F42](../findings.md#f42) and
-  [F43](../findings.md#f43).
+- Encodings that its x86 lifter and interpreter get wrong in the same way are
+  listed in `Head::shared_mistake` in [`lift`](src/lift.rs), which refuses them.
 
 ## Building
 

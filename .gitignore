@@ -37,7 +37,7 @@ rustc-ice-*.txt
 vgcore.*
 
 # --- Traces and logs --------------------------------------------------------
-# Raw traces stay out of the record (see ../agents.md).
+# Raw traces stay out of the record (see agents.md).
 *.trace
 *.trace.gz
 *.trace.zst

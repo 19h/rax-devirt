@@ -9,10 +9,10 @@ an existing manifest. The captured checkout below ships with its input and image
 ## First run
 
 Build in this directory on x86-64 Linux or on macOS with Apple silicon. You
-need the adjacent [RAX checkout](../rax4/README.md) at
-`945cbb7e13c961a64ccf4802cde7c7ae8b9431da`, Rust 1.95 or later, a C++20
-compiler, CMake 3.26 or later and Python 3 for the vendored Z3 build. On Linux
-the [Cargo configuration](.cargo/config.toml) targets x86-64-v3.
+need a checkout of RAX at `945cbb7e13c961a64ccf4802cde7c7ae8b9431da` where
+[Cargo.toml](Cargo.toml) expects it, Rust 1.95 or later, a C++20 compiler,
+CMake 3.26 or later and Python 3 for the vendored Z3 build. On Linux the
+[Cargo configuration](.cargo/config.toml) targets x86-64-v3.
 
 ```sh
 env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo build --locked --profile fast
@@ -45,14 +45,17 @@ Editing an input closes the trace until you evaluate again.
 `run` (alias `devirtualize`) prepares the state, follows all declared inputs,
 recovers guarded transfers, and compares **every output word** to a fresh
 checked replay. Each row below is an independent command. The first uses the
-included capture. The others need the corresponding adjacent files.
+included capture. The others need images that this repository does not include.
+Each manifest gives the path and the SHA-256 of its image. `$order` is a saved
+order of 520 bytes, `$packed` the packed executable, and `$input` its standard
+input.
 
 | Region | Command | What to expect |
 |---|---|---|
 | [Packed checkout capture](fixtures/checkout-capture.toml) | `devirt run checkout-capture --check credit=0` | Seven outputs and a joined computation covering the declared field ranges |
 | [Fibonacci, VMProtect](fixtures/fibonacci.toml) | `devirt run fibonacci -s n=10 --check n=0 --check n=93` | A reusable loop. The entry marker accesses a byte in the first mapped page, so this setup requires `n < 4096` |
-| [Fulfillment, VMProtect](fixtures/checkout-raw.toml) | `devirt run checkout-raw -s order=@../fulfillment/orders/mixed.bin --check credit=0` | The same seven named words, with the unpacked region's own guards |
-| [Fulfillment from Linux startup](fixtures/checkout-capture.toml) | `devirt run ../fulfillment/checkout.protected --layout checkout-capture --capture --stdin ../fulfillment/mixed.txt --check credit=0` | A new in-memory capture of the packed executable, then recovery and verification |
+| [Fulfillment, VMProtect](fixtures/checkout-raw.toml) | `devirt run checkout-raw -s order=@"$order" --check credit=0` | The same seven named words, with the unpacked region's own guards |
+| [Fulfillment from Linux startup](fixtures/checkout-capture.toml) | `devirt run "$packed" --layout checkout-capture --capture --stdin "$input" --check credit=0` | A new in-memory capture of the packed executable, then recovery and verification |
 | [PE VM input round](fixtures/engine-round.toml) | `devirt run engine-round -s a4=74060131 -s a5=1628757079 --check a4=74060132 --check a5=1628757080` | All 99 output words of one isolated call, including the 776-byte object. This is a large guarded computation with table lookups |
 
 Use the **same command** with one of these output options.
@@ -436,13 +439,13 @@ store the computation as a compact sequence of word operations.
 
 `devirt` shows a quick start. `devirt COMMAND --help` shows the options and
 defaults. `list` checks each TOML file and its image hash independently.
-Six of the seven project fixtures refer to other directories in the full
-workspace. You can run any verified fixture even if others are unavailable.
+Six of the seven fixtures need an image that is not included, and are listed
+as unavailable without it. You can run any verified fixture even if others are
+unavailable.
 
-For a small symbolic run in the full workspace, try
-`devirt replay factorial -s n=5 -u n --conditions 3`. Expect 24 instructions,
-a result of 120 and six branch conditions, with the first three shown.
-The expression applies to this path.
+For a symbolic run, try `devirt replay checkout-capture -u order --conditions 3`.
+Expect 411,827 instructions, a formula for each of the seven outputs and the
+first three path conditions. The formulas apply to this path.
 
 ### Select a fixture and set inputs
 
@@ -456,7 +459,7 @@ a TOML path directly. The ELF path is relative to that TOML file.
 - Use `-s NAME=@FILE` for a whole input in guest byte order. The size has to
   match exactly. The file path is relative to your working directory.
 - Overrides apply left to right. To patch a single field of a saved order,
-  try `-s order=@../fulfillment/orders/mixed.bin -s credit=0`.
+  try `-s order=@"$order" -s credit=0`.
 - On replay, `-u order` marks the entire input symbolic. The current numbers
   still select the path. Use `--conditions N` to see the first N conditions.
 - Field ranges guide the search in `explore`. Concrete runs check widths
@@ -627,16 +630,16 @@ from the recovered evaluator. The independent replays check final outputs.
 
 ### Linking the recovery library
 
-For a project next to `devirt/` and `rax4/`, put these entries in the
-**downstream workspace root**. Cargo reads dependency patches from the root.
-Adjust the paths to suit your layout.
+Put these entries in the **downstream workspace root**. Cargo reads dependency
+patches from the root. Replace `/path/to/devirt` with your checkout of this
+repository and `/path/to/rax` with the RAX checkout that it builds against.
 
 ```toml
 [dependencies]
-devirt = { path = "../devirt" }
+devirt = { path = "/path/to/devirt" }
 
 [patch.crates-io]
-vm-memory = { path = "../rax4/vendor/vm-memory" }
+vm-memory = { path = "/path/to/rax/vendor/vm-memory" }
 ```
 
 Use the same [target configuration](.cargo/config.toml) in the client
@@ -645,8 +648,8 @@ subprocess and a JSON parser. Prefer explicit manifest paths in automation.
 
 ## Inspect an engine round
 
-The [decode example](examples/decode.rs) uses the [engine fixture](fixtures/engine-round.toml)
-in the full workspace. Each command writes one JSON report. Call indices
+The [decode example](examples/decode.rs) uses the [engine fixture](fixtures/engine-round.toml),
+whose image is not included. Each command writes one JSON report. Call indices
 start at zero. A name such as `g450` refers to the low 32 bits of RAX
 on return from primitive call 450.
 
@@ -675,8 +678,6 @@ writes to that cell between two primitive calls.
 
 These are measurements in one isolated guest. The selected readers
 provide a consistent way to interpret the bytes. Other offsets may work.
-See the [findings](../findings.md#f66) for the observation boundaries and
-the distinction between the selector path and the full dispatch table.
 
 ## Verification
 
@@ -688,11 +689,11 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --locked --example decode
 env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --locked --lib -- devirtualize::tests::export --include-ignored
 ```
 
-The full suite needs the adjacent fixture directories. The last command also
-tests the ES module with Node.js. On a Mac,
+Tests that load a fixture whose image is not included fail without it, and so
+do those that read recorded orders. The last command also tests the ES module
+with Node.js. On a Mac,
 `cargo test --locked --test macos -- --ignored` builds small arm64 and arm64e
 programs with Xcode's compiler and captures them. Some of them run with
 `--host-access`. The optional native and capture checks in
 [DESIGN.md](DESIGN.md#what-the-tests-establish) depend on the host CPU,
-ptrace permissions and the installed libraries. The [project
-guide](../devirt.md#the-rust-crate) records the measurements and assumptions.
+ptrace permissions and the installed libraries.

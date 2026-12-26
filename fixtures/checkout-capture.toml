@@ -1,10 +1,10 @@
 name = "checkout-capture"
 about = """
-The packed program itself, fulfillment/checkout.protected, stopped by
-`devirt capture` where the marked region begins. RAX's Linux mode ran it from
-its first instruction with fulfillment/mixed.txt as standard input. The file
-holds all memory of the process with the libraries of the computer it was made
-on. Nothing is added or patched, and the marker VMProtectEnd runs as it is."""
+The packed build of the order program itself, stopped by `devirt capture` where
+the marked region begins. RAX's Linux mode ran it from its first instruction
+with the text of one order as standard input. The file holds all memory of the
+process with the libraries of the computer it was made on. Nothing is added or
+patched, and the marker VMProtectEnd runs as it is."""
 elf = "checkout-capture.elf"
 sha256 = "c3194ac1c4a0170ef0131b2e6537b15be94cc2f660a113d170f7e3cfbdad6681"
 start = 0x400957
@@ -52,7 +52,7 @@ fs_base = 0x7ffff792f780
 "xmm13.1" = 0xff00fb
 
 # Names and limits are those of the program around the region, which refuses
-# every other order (fulfillment/main.cpp).
+# every other order.
 [[input]]
 name = "order"
 mem = 0x4022c0

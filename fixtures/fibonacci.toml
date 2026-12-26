@@ -1,8 +1,7 @@
 name = "fibonacci"
 about = """
-The marked region of a VMProtect Ultra build. Setup from devirt.md, "Capture
-the region": the compiler keeps the argument in three registers, and the
-result is in rbx before the caller copies it."""
+The marked region of a VMProtect Ultra build. The compiler keeps the argument in
+three registers, and the result is in rbx before the caller copies it."""
 elf = "../../experiment/ultra"
 sha256 = "2f17e15e2833b8e8631f32d219e9e3a0ae6a0e531556f60dd2733d3c2bc2acc4"
 start = 0x400738

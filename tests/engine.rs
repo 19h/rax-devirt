@@ -2,8 +2,7 @@
 //! run.
 //!
 //! The inputs, step counts and addresses that these tests expect were recorded
-//! by earlier tools of this project (devirt.md, "A second engine", findings
-//! F14, F15 and F16) and appear only here.
+//! by earlier tools of this project and appear only here.
 
 use devirt::detect::{self, Function};
 use devirt::fixture::Fixture;
@@ -26,7 +25,7 @@ fn engine() -> Fixture {
     fixture
 }
 
-/// Instructions of a round, a model from devirt.md that this checks again.
+/// Instructions of a round, a model from earlier runs that this checks again.
 fn steps(a4: u64, a5: u64) -> u64 {
     8_044_383 + 72 * a4.count_ones() as u64 + 32 * a5.count_ones() as u64
 }

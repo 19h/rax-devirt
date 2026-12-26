@@ -40,13 +40,10 @@ documentation, and changes made by delegated agents.
   [design contracts](DESIGN.md#contracts). Inspect the owning module, its
   callers, and tests for both success and failure. Check the working tree,
   including untracked files. Preserve changes that were there when you began.
-- In the full workspace, follow the [parent guide](../agents.md). Start with
-  [the crate's project record](../devirt.md#the-rust-crate). Before extending
-  an experiment, read the latest [progress](../progress.md) and relevant
-  [findings](../findings.md). The crate is its own Git repository.
 - Preserve the [cleanroom boundary](DESIGN.md#rules). Use the Rust crate, RAX
-  sources, and project documentation. Keep the old Python implementations,
-  `experiment/src/`, and `blog/companion/` closed. Documented answers belong
+  sources, and project documentation. Keep the project's earlier
+  implementations closed, including the old Python tools, the experiment
+  sources, and the companion code of the blog. Documented answers belong
   in tests. Put program-specific setup in fixture manifests.
 - Identify the observable behavior that must survive the change. For a bug,
   reproduce it and add a focused regression case. For a readability pass,
@@ -230,10 +227,11 @@ before changing dependencies. The tested host is x86-64 Linux with the
 x86-64-v3 baseline, Rust 1.95 or newer (edition 2024), C++20, CMake 3.26 or
 newer, and Python 3 for the vendored Z3 build.
 
-- Verify `git -C ../rax4 rev-parse HEAD` against the revision in [DESIGN.md](DESIGN.md).
-  Keep RAX's default features disabled, its direct interpreter as the execution
-  reference, and the JIT out of the build. Retain the root dependency patches,
-  the single vendored Z3 backend, and the tracked lockfile.
+- Verify the revision of the RAX checkout that [Cargo.toml](Cargo.toml) names
+  against the one in [DESIGN.md](DESIGN.md). Keep RAX's default features
+  disabled, its direct interpreter as the execution reference, and the JIT out
+  of the build. Retain the root dependency patches, the single vendored Z3
+  backend, and the tracked lockfile.
 - Keep the `unsafe_code` and `unused_must_use` lints in force. Do not silence a
   warning, weaken a comparison, or adjust an expected result to hide a failure.
 - Start with the narrowest test that observes the behavior, then run broader
@@ -268,7 +266,7 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS \
     cargo run --locked --profile fast --example replay -- fixtures/checkout-capture.toml
 ```
 
-The other six fixtures need neighboring project files. The ignored native
+The other six fixtures need images that are not included. The ignored native
 comparison needs a compatible CPU and ptrace. The fresh capture comparison
 depends on the packed program and host libraries. Consult
 [what the tests establish](DESIGN.md#what-the-tests-establish) and report
@@ -285,9 +283,7 @@ missing prerequisites or skipped checks explicitly.
   or proved under specified assumptions. Keep fitting samples separate from
   held-out checks. Record counterexamples and unresolved assumptions.
 - Update the README for interface changes and DESIGN.md for contract or limit
-  changes. In the full workspace, append meaningful work, including documentation
-  changes, to the dated progress log. Give new findings stable IDs and update
-  the project guide when a supported result changes.
+  changes. Documentation refers only to files in this repository.
 - Reread the final diff and all new files. Confirm that each paragraph of
   code has a purpose, calls can be scanned in order, and return values stand
   apart. Run `git diff --check` and check working-tree status. Summarize the

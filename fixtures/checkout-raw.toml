@@ -1,7 +1,7 @@
 name = "checkout-raw"
 about = """
 The marked region of the order program, a VMProtect Ultra build without
-packing. Setup from devirt.md, "Capture the region"."""
+packing."""
 elf = "../../fulfillment/checkout.raw"
 sha256 = "bd7e5f598687d805cf0817baae60c2d62e1084a34ea245596dbc2e9780516a93"
 start = 0x400957
@@ -28,7 +28,7 @@ bytes = "c3"
 why = "the marker VMProtectEnd returns at once"
 
 # Names and limits are those of the program around the region, which refuses
-# every other order (fulfillment/main.cpp).
+# every other order.
 [[input]]
 name = "order"
 mem = 0x4022c0

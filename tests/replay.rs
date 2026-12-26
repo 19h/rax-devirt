@@ -1,9 +1,8 @@
 //! Lockstep over the recorded fixtures.
 //!
 //! The step counts and results were recorded by earlier tools of this project
-//! (see devirt.md and the fixture READMEs) and appear only here. After every
-//! instruction the translation is compared with RAX, so a run that ends has no
-//! differences.
+//! and appear only here. After every instruction the translation is compared
+//! with RAX, so a run that ends has no differences.
 
 use devirt::fixture::Fixture;
 use devirt::lockstep::Lockstep;
