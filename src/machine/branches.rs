@@ -228,7 +228,7 @@ impl Program {
         // Most registers start with an input that is rotated.
         for reg in FREE {
             if program.below(4) > 0 {
-                let input = program.one_of(&INPUTS.map(|input| input.0));
+                let input = program.one_of(&INPUTS.map(|input| input.0 as u8));
                 program.two(true, &[0x89], input, reg);
                 let count = program.below(64) as u8;
                 program.two(true, &[0xc1], 0, reg);

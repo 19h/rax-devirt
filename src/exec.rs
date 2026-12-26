@@ -31,6 +31,8 @@ pub struct Access {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecError {
+    #[error("suspended after {instruction} at {pc:#x}")]
+    Suspended { pc: u64, instruction: &'static str },
     #[error("cannot set up guest memory: {0}")]
     Memory(String),
     #[error("RAX stopped at {pc:#x}: {why}")]
@@ -208,6 +210,19 @@ impl Executor {
     /// of a distant page at the first access.
     pub(crate) fn has_page(&self, addr: u64) -> bool {
         self.space.is_resident(addr)
+    }
+
+    /// Include internal allocation tags in the final lockstep comparison.
+    pub(crate) fn read_page(&self, addr: u64, out: &mut [u8]) -> Result<(), ExecError> {
+        if addr >> 56 == crate::mem::TAG_SPACE >> 56
+            && let Guest::Aarch64(guest) = &self.guest
+        {
+            guest.read_tags(addr, out);
+
+            return Ok(());
+        }
+
+        self.read(addr, out)
     }
 
     /// Copy guest memory, whatever its protection.

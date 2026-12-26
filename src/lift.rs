@@ -498,12 +498,30 @@ impl Build {
     }
 
     fn load(&mut self, addr: Tmp, size: u8) -> Tmp {
-        self.define(size * 8, |dst| Uop::Load { dst, addr, size })
+        self.load_if(addr, size, None)
+    }
+
+    fn load_if(&mut self, addr: Tmp, size: u8, active: Option<Tmp>) -> Tmp {
+        self.define(size * 8, |dst| Uop::Load {
+            dst,
+            addr,
+            size,
+            active,
+        })
     }
 
     fn store(&mut self, addr: Tmp, src: Tmp) {
+        self.store_if(addr, src, None);
+    }
+
+    fn store_if(&mut self, addr: Tmp, src: Tmp, active: Option<Tmp>) {
         let size = self.width(src) / 8;
-        self.ops.push(Uop::Store { addr, src, size });
+        self.ops.push(Uop::Store {
+            addr,
+            src,
+            size,
+            active,
+        });
     }
 
     fn require(&mut self, cond: Tmp, fault: Fault) {
@@ -2026,7 +2044,7 @@ impl Build {
             if !written {
                 continue;
             }
-            let reg = Reg(n as u8);
+            let reg = Reg(n as u16);
             let src = self.lanes.value[n].expect("a written register has a value");
             if !matches!(self.def(src), Uop::Get { reg: same, .. } if same == reg) {
                 self.ops.push(Uop::Set { reg, src });
@@ -2194,11 +2212,21 @@ fn visit(op: &mut Uop, f: &mut dyn FnMut(&mut Tmp, bool)) {
 
             f(dst, true);
         }
-        Uop::Load { dst, addr, .. } => {
+        Uop::Load {
+            dst, addr, active, ..
+        } => {
+            if let Some(bit) = active {
+                f(bit, false);
+            }
             f(addr, false);
             f(dst, true);
         }
-        Uop::Store { addr, src, .. } => {
+        Uop::Store {
+            addr, src, active, ..
+        } => {
+            if let Some(bit) = active {
+                f(bit, false);
+            }
             f(addr, false);
             f(src, false);
         }

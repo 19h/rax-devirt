@@ -1,4 +1,41 @@
 8b020020 add x0, x1, x2
+d503205f wfe
+d503207f wfi
+d5031001 wfet x1
+d5031021 wfit x1
+d53b2400 mrs x0, rndr
+d53b2421 mrs x1, rndrrs
+91810c20 addg x0, x1, #16, #3
+d1810c20 subg x0, x1, #16, #3
+9ac21020 irg x0, x1, x2
+9ac21420 gmi x0, x1, x2
+9ac20020 subp x0, x1, x2
+bac20020 subps x0, x1, x2
+04220020 add z0.b, z1.b, z2.b
+04620420 sub z0.h, z1.h, z2.h
+04223020 and z0.d, z1.d, z2.d
+04bf5020 rdvl x0, #1
+04bf5820 rdsvl x0, #1
+042157c0 addvl x0, x1, #-2
+04615060 addpl x0, x1, #3
+04215fc0 addsvl x0, x1, #-2
+04615860 addspl x0, x1, #3
+2518e3e0 ptrue p0.b
+2518e401 pfalse p1.b
+04a0e3e2 cntw x2
+252c9000 setffr
+2519f002 rdffr p2.b
+04800440 add z0.s, p1/m, z0.s, z2.s
+04900440 mul z0.s, p1/m, z0.s, z2.s
+ce420c20 sm3ss1 v0.4s, v1.4s, v2.4s, v3.4s
+ce428020 sm3tt1a v0.4s, v1.4s, v2.s[0]
+ce429420 sm3tt1b v0.4s, v1.4s, v2.s[1]
+ce42a820 sm3tt2a v0.4s, v1.4s, v2.s[2]
+ce42bc20 sm3tt2b v0.4s, v1.4s, v2.s[3]
+ce62c020 sm3partw1 v0.4s, v1.4s, v2.4s
+ce62c420 sm3partw2 v0.4s, v1.4s, v2.4s
+cec08420 sm4e v0.4s, v1.4s
+ce62c820 sm4ekey v0.4s, v1.4s, v2.4s
 11400420 add w0, w1, #1, lsl #12
 ab244be3 adds x3, sp, w4, uxtw #2
 9a020020 adc x0, x1, x2
@@ -573,3 +610,23 @@ ce8db18b xar v11.2d, v12.2d, v13.2d, #44
 5fbd3b9b sqdmlal d27, s28, v29.s[3]
 4ea0b3fe sqdmlsl2 v30.2d, v31.4s, v0.4s
 5e63b041 sqdmlsl s1, h2, h3
+d9c00820 ldapr x0, [x1], #8
+99800820 stlr w0, [x1, #-4]!
+d9421820 ldiapp x0, x2, [x1]
+99420820 ldiapp w0, w2, [x1], #8
+d9021820 stilp x0, x2, [x1]
+99020820 stilp w0, w2, [x1, #-8]!
+1ddf0820 ldapur q0, [x1, #-16]
+dd000820 stlur d0, [x1]
+4d418420 ldap1 {v0.d}[1], [x1]
+0d018441 stl1 {v1.d}[0], [x2]
+d50321ff hint #15
+85804020 ldr z0, [x1]
+e5bf5c62 str z2, [x3, #-1, mul vl]
+85801c03 ldr p3, [x0, #7, mul vl]
+e5800424 str p4, [x1, #1, mul vl]
+a540a020 ld1w {z0.s}, p0/z, [x1]
+e540e040 st1w {z0.s}, p0, [x2]
+25a11c00 whilelo p0.s, x0, x1
+25a11400 whilelt p0.s, x0, x1
+0420bc20 movprfx z0, z1

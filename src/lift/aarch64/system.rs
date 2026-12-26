@@ -42,31 +42,13 @@ impl Arm<'_> {
             SETF8 => self.set_flags_of_narrow(8),
             SETF16 => self.set_flags_of_narrow(16),
             _ if word >> 22 != 0b11_0101_0100 => return Ok(false),
-            _ if word & 0xffff_f01f == 0xd503_201f => return self.hint(),
+            // PAuth aliases are handled first. Other HINT encodings retire
+            // without a register write. The executor handles pending waits.
+            _ if word & 0xffff_f01f == 0xd503_201f => return Ok(true),
             _ => return self.state_or_register(),
         }
 
         Ok(true)
-    }
-
-    /// Hints that do nothing, among them those of extensions that the
-    /// processor does not have. Those that sign a pointer are translated
-    /// before. The others wait for an event.
-    fn hint(&self) -> Result<bool, LiftError> {
-        const NOP: u32 = 0;
-        const YIELD: u32 = 1;
-        // Only an instruction that waits could tell whether there was an event.
-        const SEV: u32 = 4;
-        const SEVL: u32 = 5;
-        const DGH: u32 = 6;
-        const CSDB: u32 = 20;
-
-        match self.field(5, 7) {
-            NOP | YIELD | SEV | SEVL | DGH | CSDB => Ok(true),
-            // BTI
-            32 | 34 | 36 | 38 => Ok(true),
-            number => unsupported(format!("hint {number}")),
-        }
     }
 
     /// Instructions without an operand, and those with one general register.
@@ -105,6 +87,17 @@ impl Arm<'_> {
         let register = self.destination();
 
         match self.word & 0xffff_ffe0 {
+            // WFET and WFIT retire on an immediate wake or timeout.
+            0xd503_1000 | 0xd503_1020 => {}
+            0xd53b_2400 | 0xd53b_2420 => {
+                let replies = self.environment.random_replies.unwrap_or_default();
+                let reply = replies[self.field(5, 1) as usize];
+                self.set_general_constant(register, reply);
+                self.build.set_flag_const(Flag::N, false);
+                self.build.set_flag_const(Flag::Z, reply == 0);
+                self.build.set_flag_const(Flag::C, false);
+                self.build.set_flag_const(Flag::V, false);
+            }
             // MSR and MRS of TPIDR_EL0
             0xd51b_d040 => {
                 let value = self.general(register);

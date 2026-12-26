@@ -763,6 +763,27 @@ struct Stub {
 /// FPCR and FPSR, and removing a signature. An address has 47 bits below the
 /// signature in macOS, and 48 in RAX.
 fn depends_on_the_system(word: u32) -> bool {
+    // The native stub saves only AdvSIMD state. These optional extensions
+    // also require feature detection or an OS-configured tag environment.
+    // The stub must also stay in non-streaming mode with ZA disabled.
+    let scalable = word >> 25 & 15 == 2
+        || word & 0xffff_f8ff == 0xd503_407f && word & 0x600 != 0
+        || word & 0xffdf_ffe0 == 0xd51b_4240;
+    let tagged = word & 0xbfc0_c000 == 0x9180_0000
+        || matches!(word & 0xdfe0_fc00, 0x9ac0_0000 | 0x9ac0_1000 | 0x9ac0_1400);
+    let optional_crypto = word & 0xffff_fc00 == 0xcec0_8400
+        || word & 0xffe0_0000 == 0xce40_0000
+        || matches!(word & 0xffe0_fc00, 0xce60_c000 | 0xce60_c400 | 0xce60_c800);
+    let wait = matches!(word, 0xd503_205f | 0xd503_207f) || word & 0xffff_ffc0 == 0xd503_1000;
+    let random = word & 0xffff_ffc0 == 0xd53b_2400;
+    let ordered = word & 0xbfbf_fc00 == 0x9980_0800
+        || word & 0xbfa0_ec00 == 0x9900_0800
+        || word & 0x3f20_0c00 == 0x1d00_0800
+        || word & 0xbfbf_fc00 == 0x0d01_8400;
+    if scalable || tagged || optional_crypto || wait || random || ordered {
+        return true;
+    }
+
     let removes_signature = word == 0xd503_20ff || word & 0xffff_fbe0 == 0xdac1_43e0;
     let is_thread_pointer = word & 0xffdf_ffe0 == 0xd51b_d040;
     let sets_control = word & 0xffff_ffc0 == 0xd51b_4400;
@@ -1034,6 +1055,13 @@ impl Sides {
             (None, Ok(after)) => after,
             (None, Err(signal)) => return Err(format!("only the processor stops: {signal}")),
             (Some(stop), Ok(_)) => return Err(format!("only the translation stops: {stop}")),
+            (Some(Stop::Fault(Fault::StreamingState)), Err(signal)) => {
+                if signal == SIGILL {
+                    return Ok(Outcome::Stopped);
+                }
+
+                return Err(format!("streaming state fault delivered signal {signal}"));
+            }
             (Some(_), Err(SIGBUS | SIGSEGV)) => return Ok(Outcome::Stopped),
             (Some(stop), Err(signal)) => {
                 return Err(format!("signal {signal}, the translation stops: {stop}"));

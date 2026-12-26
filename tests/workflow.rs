@@ -1241,15 +1241,130 @@ fn saturation_is_part_of_the_state() {
     );
 }
 
+/// Both significands are arbitrary, but their numbers are in [1, 2).
+/// The product followed by a square root used to exhaust the Z3 work limit.
+#[test]
+fn complete_search_bounds_double_arithmetic() {
+    for (operation, threshold) in [
+        (0x1e61_0802, "v3.0=0x3ff0000000000000"),
+        (0x1e61_1802, "v3.0=0x3fe6a09e667f3bcc"),
+    ] {
+        let code = [
+            0x9240_cc00, // and x0, x0, #0xfffffffffffff
+            0xb24c_2400, // orr x0, x0, #0x3ff0000000000000
+            0x9e67_0000, // fmov d0, x0
+            0x9240_cc21, // and x1, x1, #0xfffffffffffff
+            0xb24c_2421, // orr x1, x1, #0x3ff0000000000000
+            0x9e67_0021, // fmov d1, x1
+            operation,   // fmul or fdiv d2, d0, d1
+            0x1e61_c042, // fsqrt d2, d2
+            0x1e63_2040, // fcmp d2, d3
+            0x5400_004a, // b.ge end
+            0xd280_0025, // mov x5, #1
+            0xd503_201f,
+        ];
+        let args = [
+            "--input",
+            "x=x0",
+            "--input",
+            "z=x1",
+            "--register",
+            threshold,
+            "--output",
+            "y=x5",
+            "--merge",
+            "0",
+            "--strategy",
+            "complete",
+            "--check",
+            "x=0,z=0xffffffffffffffff",
+        ];
+
+        let result = arm(&code, &args);
+
+        assert!(result.status.success(), "{operation:#x}: {result:?}");
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["coverage"], "all_words");
+        assert_eq!(report["checks"][0]["outputs"], json!([0]));
+    }
+}
+
+#[test]
+fn complete_search_bounds_widening_product_and_unsigned_quotient() {
+    let code = [
+        0x9ba1_7c04, // umull x4, w0, w1
+        0xb200_0042, // orr x2, x2, #0x100000001
+        0x9ac2_0884, // udiv x4, x4, x2
+        0xeb03_009f, // cmp x4, x3
+        0x5400_0049, // b.ls end
+        0xd280_0025, // mov x5, #1
+        0xd503_201f,
+    ];
+    let args = [
+        "--input",
+        "x=x0",
+        "--input",
+        "y=x1",
+        "--input",
+        "z=x2",
+        "--register",
+        "x3=0xfffffffd", // floor((2^32 - 1)^2 / (2^32 + 1))
+        "--output",
+        "flag=x5",
+        "--merge",
+        "0",
+        "--strategy",
+        "complete",
+        "--check",
+        "x=0xffffffff,y=0xffffffff,z=0",
+    ];
+
+    let result = arm(&code, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["coverage"], "all_words");
+    assert_eq!(report["checks"][0]["outputs"], json!([0]));
+}
+
+#[test]
+fn sve_predicates_merge_only_selected_lanes() {
+    let code = [
+        0x0480_0440, // add z0.s, p1/m, z0.s, z2.s
+        0x04bf_5823, // rdsvl x3, #1
+        0xd503_201f,
+    ];
+    let args = [
+        "--input",
+        "x=z0.0",
+        "--register",
+        "p1=1",
+        "--register",
+        "z2.0=0x100000002",
+        "--output",
+        "result=v0.0",
+        "--output",
+        "bytes=x3",
+        "--check",
+        "x=0x5ffffffff",
+    ];
+
+    let result = arm(&code, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["checks"][0]["outputs"], json!([0x500000001_u64, 16]));
+}
+
 /// Instructions that are not modelled stop the run and are named.
 #[test]
 fn unsupported_aarch64_instructions_are_refused() {
     for instruction in [
-        0x0420_0000, // add z0.b, z0.b, z0.b
-        0xcec0_8400, // sm4e v0.4s, v0.4s
-        0x9adf_1000, // irg x0, x0
+        0x0414_0000, // reserved byte-width SVE division
+        0xcec0_8800, // reserved adjacent to SM4E
+        0x9180_4000, // reserved ADDG field
         0x9ac2_3020, // pacga x0, x1, x2, without a key
-        0xd503_205f, // wfe
+        0xd503_21fe, // invalid HINT destination
         0xd400_0001, // svc #0
         0x0000_0000, // udf #0
     ] {

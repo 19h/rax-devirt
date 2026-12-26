@@ -18,8 +18,8 @@ name = "devirt"
 path = "src/main.rs"
 
 [dependencies]
-# RAX is the only decoder, executor and lifter. Pinned by commit in DESIGN.md:
-# 945cbb7e13c961a64ccf4802cde7c7ae8b9431da. The JIT stays out: single steps
+# RAX base 945cbb7e13c961a64ccf4802cde7c7ae8b9431da plus the direct
+# interpreter changes described in DESIGN.md. The JIT stays out: single steps
 # never use it, and no recorded value may come from it. The Linux and Darwin
 # personalities are what `capture` runs programs with.
 rax = { path = "../rax4", default-features = false, features = [

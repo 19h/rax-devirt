@@ -310,7 +310,7 @@ impl Arm<'_> {
 
 /// What one lane becomes.
 impl Arm<'_> {
-    fn distance(&mut self, less: BinOp, a: Tmp, b: Tmp) -> Tmp {
+    pub(super) fn distance(&mut self, less: BinOp, a: Tmp, b: Tmp) -> Tmp {
         let is_less = self.build.bin(less, a, b);
         let up = self.build.bin(BinOp::Sub, b, a);
         let down = self.build.bin(BinOp::Sub, a, b);

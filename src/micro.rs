@@ -96,7 +96,7 @@ impl Family {
 
     /// Every lane of the architectural state.
     pub fn registers(self) -> impl Iterator<Item = Reg> + Clone {
-        self.lanes().map(|n| Reg(n as u8))
+        self.lanes().map(|n| Reg(n as u16))
     }
 }
 
@@ -108,7 +108,7 @@ impl Family {
 /// register, and the system registers that a program can see. A state has only
 /// the lanes of its [`Family`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Reg(pub u8);
+pub struct Reg(pub u16);
 
 impl Reg {
     pub const RAX: Reg = Reg(0);
@@ -135,29 +135,70 @@ impl Reg {
     /// What an exclusive load has marked: its address, and its size in bytes
     /// from bit 56 up. 0 if nothing is marked.
     pub const EXCLUSIVE: Reg = Reg(152);
-    pub const COUNT: usize = 153;
+    pub const FFR: Reg = Reg(169);
+    pub const SVCR: Reg = Reg(234);
+    pub const MODE: Reg = Reg(267);
+    pub const DAIF: Reg = Reg(268);
+    pub const COUNT: usize = 291;
+
+    /// Inactive stack. The current stack is always in SP.
+    pub const fn stack(el: u8) -> Reg {
+        assert!(el <= 3);
+
+        Reg(269 + el as u16)
+    }
+
+    pub const fn bank(el: u8, index: u8) -> Reg {
+        assert!(el >= 1 && el <= 3 && index < 6);
+
+        Reg(273 + 6 * (el - 1) as u16 + index as u16)
+    }
+
+    /// Word of a scalable vector. Its first two words alias Vn.
+    pub const fn z(n: u8, lane: u8) -> Reg {
+        assert!(n < 32 && lane < 4);
+        if lane < 2 {
+            return Self::v(n, lane);
+        }
+
+        Reg(170 + 2 * n as u16 + (lane - 2) as u16)
+    }
+
+    /// One half of a 128-bit horizontal ZA row.
+    pub const fn za(row: u8, half: u8) -> Reg {
+        assert!(row < 16 && half < 2);
+
+        Reg(235 + 2 * row as u16 + half as u16)
+    }
+
+    /// Predicate register, with one active bit per vector byte.
+    pub const fn predicate(n: u8) -> Reg {
+        assert!(n < 16);
+
+        Reg(153 + n as u16)
+    }
 
     pub const fn gpr(n: u8) -> Reg {
         assert!(n < 16);
-        Reg(n)
+        Reg(n as u16)
     }
 
     /// One of the general registers X0 to X30.
     pub const fn x(n: u8) -> Reg {
         assert!(n < 31);
-        Reg(51 + n)
+        Reg(51 + n as u16)
     }
 
     /// Lane 0 or 1 of a SIMD register of AArch64.
     pub const fn v(n: u8, lane: u8) -> Reg {
         assert!(n < 32 && lane < 2);
-        Reg(83 + 2 * n + lane)
+        Reg(83 + 2 * n as u16 + lane as u16)
     }
 
     /// Lane 0 or 1 of an XMM register.
     pub const fn xmm(n: u8, lane: u8) -> Reg {
         assert!(n < 16 && lane < 2);
-        Reg(16 + 2 * n + lane)
+        Reg(16 + 2 * n as u16 + lane as u16)
     }
 
     /// True for a general register of x86.
@@ -174,7 +215,14 @@ impl Reg {
     }
 
     pub fn from_name(name: &str) -> Option<Reg> {
-        (0..Reg::COUNT as u8)
+        if let Some(vector) = name.strip_prefix(['z', 'Z'])
+            && vector.starts_with(|c: char| c.is_ascii_digit())
+            && (vector.ends_with(".0") || vector.ends_with(".1"))
+        {
+            return Self::from_name(&format!("v{vector}"));
+        }
+
+        (0..Reg::COUNT as u16)
             .map(Reg)
             .find(|r| r.to_string().eq_ignore_ascii_case(name))
     }
@@ -202,6 +250,20 @@ impl std::fmt::Display for Reg {
             150 => f.write_str("tpidrro_el0"),
             151 => f.write_str("dit"),
             152 => f.write_str("exclusive"),
+            n @ 153..=168 => write!(f, "p{}", n - 153),
+            169 => f.write_str("ffr"),
+            n @ 170..=233 => write!(f, "z{}.{}", (n - 170) / 2, 2 + (n - 170) % 2),
+            234 => f.write_str("svcr"),
+            n @ 235..=266 => write!(f, "za{}.{}", (n - 235) / 2, (n - 235) % 2),
+            267 => f.write_str("mode"),
+            268 => f.write_str("daif"),
+            n @ 269..=272 => write!(f, "sp_el{}", n - 269),
+            n @ 273..=290 => {
+                let names = ["elr", "spsr", "esr", "vbar", "far", "tpidr"];
+                let name = names[usize::from(n - 273) % 6];
+
+                write!(f, "{name}_el{}", 1 + (n - 273) / 6)
+            }
             n => write!(f, "reg{n}"),
         }
     }
@@ -367,6 +429,11 @@ pub enum Fault {
     /// A pointer of AArch64 that is authenticated does not carry the signature
     /// that belongs to it.
     BadSignature,
+    /// Logical and allocation tags differ on a data access.
+    TagMismatch,
+    /// A matrix instruction requires ZA or streaming mode.
+    StreamingState,
+    ExceptionLevel,
 }
 
 /// One operation. Widths are in bits, memory sizes in bytes.
@@ -511,12 +578,16 @@ pub enum Uop {
         dst: Tmp,
         addr: Tmp,
         size: u8,
+        /// A false predicate yields zero without inspecting memory.
+        active: Option<Tmp>,
     },
     /// Little-endian store of 1, 2, 4 or 8 bytes.
     Store {
         addr: Tmp,
         src: Tmp,
         size: u8,
+        /// A false predicate suppresses the entire access.
+        active: Option<Tmp>,
     },
     /// The instruction completes only if the one-bit word `cond` is 1.
     Require {
@@ -841,12 +912,28 @@ impl Micro {
 
                     Some((dst, w))
                 }
-                Uop::Load { dst, addr, size } => {
+                Uop::Load {
+                    dst,
+                    addr,
+                    size,
+                    active,
+                } => {
+                    if let Some(bit) = active {
+                        wants(&width, bit, 1)?;
+                    }
                     memory(size)?;
                     wants(&width, addr, 64)?;
                     Some((dst, size * 8))
                 }
-                Uop::Store { addr, src, size } => {
+                Uop::Store {
+                    addr,
+                    src,
+                    size,
+                    active,
+                } => {
+                    if let Some(bit) = active {
+                        wants(&width, bit, 1)?;
+                    }
                     memory(size)?;
                     wants(&width, addr, 64)?;
                     wants(&width, src, size * 8)?;
@@ -970,7 +1057,7 @@ mod tests {
         let mask = |flags: &[Flag]| flags.iter().fold(0u64, |m, f| m | 1 << f.bit());
         assert_eq!(mask(&Flag::X86), Flag::RFLAGS_MASK);
         assert_eq!(mask(&Flag::AARCH64), Flag::NZCV_MASK);
-        for n in 0..Reg::COUNT as u8 {
+        for n in 0..Reg::COUNT as u16 {
             assert_eq!(Reg::from_name(&Reg(n).to_string()), Some(Reg(n)));
         }
         assert_eq!(Reg::xmm(15, 1), Reg(47));
@@ -980,7 +1067,7 @@ mod tests {
     fn every_register_and_flag_belongs_to_one_family() {
         let families = [Family::X86, Family::Aarch64];
         let registers: Vec<Reg> = families.iter().flat_map(|f| f.registers()).collect();
-        let all_registers: Vec<Reg> = (0..Reg::COUNT as u8).map(Reg).collect();
+        let all_registers: Vec<Reg> = (0..Reg::COUNT as u16).map(Reg).collect();
         let flags: Vec<Flag> = families.iter().flat_map(|f| f.flags()).copied().collect();
 
         assert_eq!(registers, all_registers);

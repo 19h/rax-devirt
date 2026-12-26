@@ -9,15 +9,19 @@
 //! of floating point are in [`float`], those of cryptography in [`cipher`], and
 //! those that saturate in [`saturate`]. Arithmetic on lanes is in [`simd`].
 //!
-//! Everything else is an error. That includes SVE, SME and memory tagging.
+//! Vector length arithmetic and the supported SVE operations are in [`sve`].
 
 mod cipher;
 mod direct;
+mod exception;
 mod exclusive;
 mod float;
+mod mte;
 mod saturate;
 mod signing;
 mod simd;
+mod sme;
+mod sve;
 mod system;
 #[cfg(test)]
 mod tests;
@@ -67,10 +71,27 @@ pub(super) fn translate(
         vectors: Vec::new(),
     };
     let (flow, is_call) = arm.instruction(word)?;
+    if environment.wide_vectors && arm.word >> 25 & 15 != 2 {
+        // A non-SVE write to V must clear the upper part of Z, even
+        // when the lower bits do not change. Only the fixed-width
+        // profile can currently execute these writes in the reference.
+        let vectors = Reg::v(0, 0).0 as usize..=Reg::v(31, 1).0 as usize;
+        if arm.build.lanes.written[vectors].contains(&true) {
+            return unsupported("a fixed-width SIMD write at VL=256");
+        }
+    }
+
+    if environment.checked_tags {
+        arm.finish_tag_checks()?;
+    }
 
     let mut bytes = [0; 15];
     bytes[..word.len()].copy_from_slice(word);
-    let micro = arm.build.finish(bytes, LENGTH, flow, is_call);
+    let mut micro = arm.build.finish(bytes, LENGTH, flow, is_call);
+    if environment.checked_tags {
+        // Validate both halves of a pair before the first store.
+        micro.ops.sort_by_key(Uop::writes);
+    }
 
     if usize::from(micro.tmps) > MAX_TMPS {
         return unsupported(format!("an instruction with {} parts", micro.tmps));
@@ -422,14 +443,25 @@ impl Arm<'_> {
 /// The instruction as a whole.
 impl Arm<'_> {
     fn instruction(&mut self, code: &[u8]) -> Result<(Flow, bool), LiftError> {
+        if self.environment.exception_vectors
+            && let Some(flow) = self.privileged()
+        {
+            return Ok((flow, false));
+        }
+
         if let Some(flow) = self.signing()? {
             return Ok(flow);
         }
 
-        let is_done = self.float()?
+        let is_done = self.sme()?
+            || self.sve()?
+            || self.tag_arithmetic()
+            || self.tag_memory()?
+            || self.float()?
             || self.cryptographic()?
             || self.saturating()?
             || self.direct()?
+            || self.ordered_transfer()?
             || self.vector_transfer()?
             || self.system()?
             || self.exclusive()?;
@@ -1241,6 +1273,7 @@ impl Arm<'_> {
 
     /// Load `bytes` bytes through `address`.
     fn load(&mut self, address: Tmp, bytes: u8) -> Tmp {
+        self.check_tags(address, bytes);
         let address = self.data_address(address);
 
         self.build.load(address, bytes)
@@ -1248,13 +1281,14 @@ impl Arm<'_> {
 
     /// Store `value` through `address`.
     fn store(&mut self, address: Tmp, value: Tmp) {
+        self.check_tags(address, self.build.width(value) / 8);
         let address = self.data_address(address);
         self.build.store(address, value);
     }
 
     /// The part of `address` that a load or store looks at.
     fn data_address(&mut self, address: Tmp) -> Tmp {
-        if !self.environment.ignores_top_byte {
+        if !self.environment.data_ignores_top_byte() {
             return address;
         }
 

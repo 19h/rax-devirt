@@ -5,8 +5,10 @@ executes, decodes and lifts. z3 proves. Nothing here needs Python, iced-x86 or
 IDA at run time. Results and limits are in the [guide](../devirt.md#the-rust-crate),
 the sequence of work in the [log](../progress.md).
 
-Pinned: RAX commit `945cbb7e13c961a64ccf4802cde7c7ae8b9431da` in `../rax4`, used
-in place and not modified, with the features `guest-x86_64`, `guest-arm`,
+RAX uses base commit `945cbb7e13c961a64ccf4802cde7c7ae8b9431da` in `../rax4`
+plus the accompanying working-tree changes to the Arm model and interpreter.
+The base commit alone lacks the vector, exception and tag interfaces.
+The enabled features are `guest-x86_64`, `guest-arm`,
 `user-linux` and `user-darwin` and without the default ones. Crate `z3` `=0.25.0`
 with only the feature `vendored`, which is Z3 5.4.1, linked statically (`devirt
 z3` prints the version).
@@ -600,11 +602,41 @@ question must not depend on the machine.
 - Not translated on x86: VEX, EVEX and XOP, x87, string instructions, CMPXCHG and
   other atomic read-modify-write operations, SHLD and SHRD on 16 bits in memory
   with a count that may exceed 16, near branches with 66h, MOVSXD without REX.W.
-- Not translated on AArch64: SVE and SME, memory tagging (STG, LDG, IRG, ADDG and
-  the others), SM3 and SM4, the ordered loads and stores of FEAT_LRCPC3, WFE, WFI
-  and their forms with a limit, RNDR, hints without a name, and all system
-  registers other than NZCV, FPCR, FPSR, DIT, TPIDR_EL0, TPIDRRO_EL0, CTR_EL0,
-  DCZID_EL0 and those of the counter. PACGA is refused if its key is not in use.
+- SVE uses VL=128 or 256 bits. The supported subset includes integer ADD/SUB,
+  logical operations, merging integer arithmetic, PTRUE/PFALSE, SETFFR/RDFFR,
+  counts, WHILELT/LE/LO/LS, MOVPRFX, length arithmetic and whole Z/P spills
+  and fills. Contiguous LD1/ST1 support a scalar base and immediate displacement.
+  Each conditional load or store carries a one-bit predicate. Inactive lanes
+  produce no memory access. A symbolic predicate constrains the path.
+  Fixed-width SIMD writes at VL=256, gather/scatter, scalable floating point
+  and general SVE2 are outside this subset.
+  Streaming SME uses VL=SVL=128. SMSTART/SMSTOP and SVCR change the state.
+  ZERO selects ZA rows and the byte integer outer products accumulate into
+  32-bit tiles. Scalar SME length arithmetic always uses SVL=128.
+  Register indices now use `u16`. CPU state includes the upper words of Z,
+  predicates, FFR, SVCR, ZA, exception state and banked stacks.
+- SM3SS1, SM3TT1A/B, SM3TT2A/B, SM3PARTW1/2, SM4E and SM4EKEY operate on
+  AdvSIMD registers. `sm4_substitute` substitutes each byte of a 32-bit word.
+  Ordered transfers include indexed LDAPR/STLR, LDIAPP/STILP, SIMD LDAPUR/STLUR
+  and LDAP1/STL1. Replay observes address order in one thread.
+- MTE supports ADDG, SUBG, SUBP, SUBPS, GMI and deterministic IRG with an
+  empty system exclusion mask. With `checked_tags`, LDG, STG, ST2G, STZG,
+  STZ2G and STGP use separate allocation tags. A byte at internal address
+  `2^60 + (data_address & ~15)` represents one 4-bit tag, initially zero,
+  with the data page's permissions. Guest pointers lose their top byte.
+  Scalar loads and stores check both ends of each access. Tag operations,
+  guards and stores participate in the term graph, undo log and final memory
+  comparison. Transfers outside the checked scalar classes are refused.
+  No asynchronous fault queue, tag override or bulk tag arrays are modeled.
+- WFE/WFI can suspend in the reference executor. WFET/WFIT retire immediately.
+  The single-thread model accepts unnamed hints, and RNDR/RNDRRS use fixed
+  replies with zero denoting failure. PACGA requires its key.
+- The optional flat exception profile supports EL0t and EL1h through EL3h,
+  CurrentEL, SPSel reads, DAIF, SP_EL0 and ELR, SPSR, ESR, FAR, VBAR and
+  TPIDR banks. SVC enters at least EL1, HVC targets EL2 and SMC targets EL3.
+  ERET restores the selected stack, NZCV, DIT and DAIF. This profile covers
+  synchronous calls and legal AArch64 returns. Other faults stop execution.
+  It has no page tables, firmware, external interrupts or AArch32 transitions.
 - A load or store that changes its base and also moves it has no defined outcome
   and is refused. So are a pair that loads one register twice, an exclusive store
   whose status is also its address or data, and encodings in which a reserved bit
@@ -612,10 +644,15 @@ question must not depend on the machine.
 - The modelled processor has no FEAT_AFP. The bits of FPCR that select its rules,
   AH, FIZ and NEP, do not exist, and a write to them changes nothing. A program
   that sets them on a newer processor gets other results there.
-- z3 is slow for products, quotients and roots of 64 bits. Questions about them
-  often end as *Unknown*, so the recovery is `guarded` and an assumption stays
-  open. Loops over floating-point numbers are recovered only as far as the
-  questions about them are answered.
+- Before asking z3 to expand 64-bit multiplication, division or binary64
+  square root, the generalization pass preserves known bits and adds enclosing
+  intervals. Integer corners use 128-bit intermediates. Wrapping intervals
+  are discarded. Finite, single-sign floating-point intervals use guest
+  rounding at the corners. Denominators that can be zero and unsupported
+  rounding modes get no range facts. The added work and storage are linear
+  in graph size. Only an unsatisfiable generalized query settles the original.
+  Otherwise the original query runs with its normal budget and model check.
+  *Unknown* leaves an assumption open and recovery guarded.
 - Code that an AArch64 region has written is executed as it was written. A
   processor promises that only after DC CVAU, IC IVAU and ISB, and a run does not
   notice if a program leaves them out.

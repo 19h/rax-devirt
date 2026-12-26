@@ -164,6 +164,12 @@ impl Code {
     /// that takes a value from outside is not one either, because only the
     /// executor could tell which.
     fn block(&mut self, mem: &mut Memory, block: (u64, u64), most: usize) -> Option<Arc<[Micro]>> {
+        // An event sent by either arm could determine whether a later WFE
+        // retires. Only the reference executor owns the pending event.
+        if mem.image().environment().suspend_on_wait {
+            return None;
+        }
+
         if let Some(known) = self.blocks.get(&block) {
             return known.clone();
         }
@@ -328,7 +334,7 @@ impl Lockstep {
         let mut theirs = [0; PAGE];
         for addr in self.compared_pages() {
             self.exec
-                .read(addr, &mut theirs)
+                .read_page(addr, &mut theirs)
                 .map_err(|e| fail(step, e.into()))?;
             let ours = self.machine.mem.page_bytes(addr).expect("mapped");
             if let Some(i) = (0..PAGE).find(|&i| ours[i] != theirs[i]) {

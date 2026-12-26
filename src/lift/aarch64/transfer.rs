@@ -187,6 +187,106 @@ fn vector_bytes(width: MemWidth) -> Result<u8, LiftError> {
 
 /// Decoding.
 impl Arm<'_> {
+    /// FEAT_LRCPC3 transfers overlap the SIMD structure encoding space.
+    pub(super) fn ordered_transfer(&mut self) -> Result<bool, LiftError> {
+        let word = self.word;
+        let single = word & 0xbfbf_fc00 == 0x9980_0800;
+        let pair = word & 0xbfa0_ec00 == 0x9900_0800;
+        let lane = word & 0xbfbf_fc00 == 0x0d01_8400;
+        let vector = word & 0x3f20_0c00 == 0x1d00_0800;
+        if !(single || pair || lane || vector) {
+            return Ok(false);
+        }
+
+        self.require_aligned_stack();
+        let base = Self::base(self.first_source());
+        let start = self.build.lane(base);
+        let register = self.destination();
+        let load = self.field(22, 1) != 0;
+        let bytes = 1u8 << (word >> 30);
+        if lane || vector {
+            let (address, elements) = if lane {
+                let index = self.field(30, 1) as u8;
+                let elements = Elements {
+                    width: 64,
+                    lanes: vec![Lane { register, index }],
+                    rest: Rest::Keep,
+                };
+
+                (start, elements)
+            } else {
+                let wide = self.field(23, 1) != 0;
+                if wide && bytes != 1 {
+                    return unsupported("a reserved ordered SIMD transfer");
+                }
+
+                let offset = ((word as i32) << 11) >> 23;
+                let address = self.plus(start, offset as u64);
+                let width = if wide { 16 } else { bytes };
+
+                (address, Elements::registers(&[register], width))
+            };
+
+            self.require_atomic_alignment(address, elements.bytes() as u8);
+            if load {
+                self.load_elements(address, &elements);
+            } else {
+                self.store_elements(address, &elements);
+            }
+
+            return Ok(true);
+        }
+
+        let second = self.field(16, 5) as u8;
+        let writeback = self.field(12, 1) == 0;
+        let rn = self.first_source();
+        if writeback && rn != 31 && (rn == register || pair && rn == second) {
+            return unsupported("an ordered transfer that writes back to a data register");
+        }
+
+        if pair && load && register == second {
+            return unsupported("an ordered pair that loads one register twice");
+        }
+
+        let total = u64::from(bytes) * if pair { 2 } else { 1 };
+        let pre_index = writeback && !load;
+        let first = if pre_index {
+            self.plus(start, total.wrapping_neg())
+        } else {
+            start
+        };
+        self.require_atomic_alignment(first, bytes);
+        if pair {
+            let upper = self.plus(first, bytes.into());
+            self.require_atomic_alignment(upper, bytes);
+            if pre_index {
+                self.ordered_register(upper, second, bytes, load);
+            }
+        }
+        self.ordered_register(first, register, bytes, load);
+        if pair && !pre_index {
+            let upper = self.plus(first, bytes.into());
+            self.ordered_register(upper, second, bytes, load);
+        }
+        if writeback {
+            let updated = if load { self.plus(start, total) } else { first };
+            self.build.set_lane(base, updated);
+        }
+
+        Ok(true)
+    }
+
+    fn ordered_register(&mut self, address: Tmp, register: u8, bytes: u8, load: bool) {
+        if load {
+            let value = self.load(address, bytes);
+            self.set_general(register, value);
+        } else {
+            let value = self.general(register);
+            let narrow = self.build.extract(value, 0, bytes * 8);
+            self.store(address, narrow);
+        }
+    }
+
     /// Translate a load or store of SIMD registers other than a pair. Returns
     /// false if the instruction is something else.
     pub(super) fn vector_transfer(&mut self) -> Result<bool, LiftError> {

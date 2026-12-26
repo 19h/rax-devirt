@@ -327,7 +327,7 @@ fn choose(rng: &mut Rng, p: &Program) -> Vec<Input> {
                 Input::Regs(vec![Reg::RBX, Reg::gpr(12)], size)
             }
             5 if p.changes => Input::Mem(START + rng.below(0x60), 1 + rng.below(9)),
-            4 | 5 => Input::Regs(vec![Reg(16 + rng.below(34) as u8)], size),
+            4 | 5 => Input::Regs(vec![Reg(16 + rng.below(34) as u16)], size),
             6..=8 => {
                 let at = rng.target();
                 let most = rng.pick(&[20, 20, 20, 100]);

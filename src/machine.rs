@@ -1189,7 +1189,18 @@ impl Machine {
                     }
                     self.define(dst, num, sym);
                 }
-                Uop::Load { dst, addr, size } => {
+                Uop::Load {
+                    dst,
+                    addr,
+                    size,
+                    active,
+                } => {
+                    if !self.access_enabled(active) {
+                        self.define(dst, 0, Sym::None);
+
+                        continue;
+                    }
+
                     let at = self.nums[addr as usize];
                     let index = self.tmp_term(addr, 64);
                     let entry = match index {
@@ -1212,7 +1223,16 @@ impl Machine {
                     });
                     self.define(dst, num, Sym::of(term));
                 }
-                Uop::Store { addr, src, size } => {
+                Uop::Store {
+                    addr,
+                    src,
+                    size,
+                    active,
+                } => {
+                    if !self.access_enabled(active) {
+                        continue;
+                    }
+
                     let at = self.nums[addr as usize];
                     if let Some(term) = self.tmp_term(addr, 64) {
                         self.constrain(Why::StoreAddress, term, at);
@@ -1293,6 +1313,24 @@ impl Machine {
         if self.graph.len() >= self.compact_at {
             self.compact(&mut []);
         }
+    }
+
+    #[inline(always)]
+    /// The order and number of actual accesses are part of the path.
+    fn access_enabled(&mut self, active: Option<Tmp>) -> bool {
+        let Some(bit) = active else {
+            return true;
+        };
+        let value = self.nums[bit as usize];
+        if let Some(term) = self.tmp_term(bit, 1) {
+            self.constrain(Why::Operand, term, value);
+        }
+
+        value != 0
+    }
+
+    pub(crate) fn predicate_value(&self, bit: Tmp) -> bool {
+        self.nums[bit as usize] != 0
     }
 
     #[inline(always)]

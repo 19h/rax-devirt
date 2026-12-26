@@ -22,9 +22,9 @@ pub(super) fn size(op: PolynomialOp, w: u8) -> u64 {
         PolynomialOp::CarrylessProduct | PolynomialOp::CarrylessProductHigh => {
             TERMS_OF_A_BIT * u64::from(w) + 4
         }
-        PolynomialOp::AesSubstitute | PolynomialOp::AesInverseSubstitute => {
-            4 * TERMS_OF_A_TABLE + 8
-        }
+        PolynomialOp::AesSubstitute
+        | PolynomialOp::AesInverseSubstitute
+        | PolynomialOp::Sm4Substitute => 4 * TERMS_OF_A_TABLE + 8,
         PolynomialOp::AesMix => TERMS_OF_A_MIX,
         PolynomialOp::AesInverseMix => 3 * TERMS_OF_A_MIX,
     }
@@ -37,7 +37,9 @@ pub(super) fn encode(op: PolynomialOp, w: u8, a: &BV, b: &BV) -> BV {
     match op {
         PolynomialOp::CarrylessProduct => product(a, b, w),
         PolynomialOp::CarrylessProductHigh => product(&a.zero_ext(w), b, w).extract(2 * w - 1, w),
-        PolynomialOp::AesSubstitute | PolynomialOp::AesInverseSubstitute => substitute(op, a),
+        PolynomialOp::AesSubstitute
+        | PolynomialOp::AesInverseSubstitute
+        | PolynomialOp::Sm4Substitute => substitute(op, a),
         PolynomialOp::AesMix => mix(a),
         PolynomialOp::AesInverseMix => mix(&mix(&mix(a))),
     }

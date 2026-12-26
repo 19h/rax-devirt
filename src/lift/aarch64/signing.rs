@@ -350,7 +350,7 @@ impl Arm<'_> {
     /// Whether the upper byte of a pointer in the lower half of the addresses
     /// has no part in a signature. The other half belongs to the system.
     fn can_have_tag(&self, is_data: bool) -> bool {
-        is_data && self.environment.ignores_top_byte
+        is_data && self.environment.data_ignores_top_byte()
     }
 
     /// The upper byte of `pointer` if that is a tag, and otherwise `other`.

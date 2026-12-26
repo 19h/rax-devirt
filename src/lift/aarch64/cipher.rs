@@ -131,6 +131,7 @@ impl Arm<'_> {
             0x5e28_1800 => self.sha1_schedule_end(),
             0x5e28_2800 => self.sha256_schedule_start(),
             0xcec0_8000 => self.sha512_schedule_start(),
+            0xcec0_8400 => self.sm4_rounds(false),
             _ => return self.cryptographic_of_two(),
         }
 
@@ -153,6 +154,11 @@ impl Arm<'_> {
             0xce60_8400 => self.sha512_rounds_second(),
             0xce60_8800 => self.sha512_schedule_end(),
             0xce60_8c00 => self.xor_with_rotated(),
+            0xce60_c000 => self.sm3_schedule(false),
+            0xce60_c400 => self.sm3_schedule(true),
+            0xce60_c800 => self.sm4_rounds(true),
+            _ if word & 0xffe0_8000 == 0xce40_0000 => self.sm3_ss1(),
+            _ if word & 0xffe0_c000 == 0xce40_8000 => self.sm3_round(),
             _ if word & 0xffe0_0000 == 0xce80_0000 => self.xor_and_rotate(),
             _ if word & 0xffc0_8000 == 0xce00_0000 => self.xor_of_three(),
             _ if word & 0xbfe0_fc00 == 0x2e20_9c00 => self.polynomial_product(),
@@ -161,6 +167,106 @@ impl Arm<'_> {
         }
 
         Ok(true)
+    }
+
+    fn sm3_ss1(&mut self) {
+        let first = self.words(self.first_source())[3];
+        let second = self.words(self.other_source())[3];
+        let third = self.words(self.field(10, 5) as u8)[3];
+        let rotated = self.rotated(first, 20);
+        let sum = self.all_added(&[rotated, second, third]);
+        let result = self.rotated(sum, 25);
+        let zero = self.build.constant(32, 0);
+        self.set_words([zero, zero, zero, result]);
+    }
+
+    fn sm3_round(&mut self) {
+        let [last, third, second, first] = self.words(self.destination());
+        let mut sum = self.words(self.first_source())[3];
+        let message = self.words(self.other_source())[self.field(12, 2) as usize];
+        let tt2 = self.field(11, 1) != 0;
+        let mix = match self.field(10, 2) {
+            1 => self.majority(first, second, third),
+            3 => self.choose(first, second, third),
+            _ => self.all_xored(&[first, second, third]),
+        };
+
+        if !tt2 {
+            let rotated = self.rotated(first, 20);
+            sum = self.build.bin(BinOp::Xor, sum, rotated);
+        }
+
+        let mut result = self.all_added(&[last, mix, sum, message]);
+        if tt2 {
+            result = self.round_sigma(result, [0, 23, 15]);
+        }
+
+        let moved = self.rotated(second, if tt2 { 13 } else { 23 });
+        self.set_words([third, moved, first, result]);
+    }
+
+    fn sm3_schedule(&mut self, second_part: bool) {
+        let mut result = self.words(self.destination());
+        let first = self.words(self.first_source());
+        let second = self.words(self.other_source());
+
+        if second_part {
+            let additions = [0, 1, 2, 3].map(|index| {
+                let rotated = self.rotated(second[index], 25);
+
+                self.build.bin(BinOp::Xor, first[index], rotated)
+            });
+            for index in 0..4 {
+                result[index] = self.build.bin(BinOp::Xor, result[index], additions[index]);
+            }
+
+            let correction = self.round_sigma(additions[0], [17, 2, 26]);
+            result[3] = self.build.bin(BinOp::Xor, result[3], correction);
+        } else {
+            // The final word depends on the newly expanded first word.
+            for index in 0..4 {
+                let next = second.get(index + 1).copied().unwrap_or(result[0]);
+                let rotated = self.rotated(next, 17);
+                let mixed = self.all_xored(&[result[index], first[index], rotated]);
+                result[index] = self.round_sigma(mixed, [0, 17, 9]);
+            }
+        }
+
+        self.set_words(result);
+    }
+
+    fn sm4_rounds(&mut self, key_schedule: bool) {
+        let (mut state, keys) = if key_schedule {
+            (
+                self.words(self.first_source()),
+                self.words(self.other_source()),
+            )
+        } else {
+            (
+                self.words(self.destination()),
+                self.words(self.first_source()),
+            )
+        };
+        let rotations: &[u8] = if key_schedule {
+            &[19, 9]
+        } else {
+            &[30, 22, 14, 8]
+        };
+
+        for key in keys {
+            let [oldest, second, third, last] = state;
+            let input = self.all_xored(&[second, third, last, key]);
+            let bytes = self.polynomial(PolynomialOp::Sm4Substitute, input, input);
+            let mut next = self.build.bin(BinOp::Xor, oldest, bytes);
+            for &distance in rotations {
+                let rotated = self.rotated(bytes, distance);
+                next = self.build.bin(BinOp::Xor, next, rotated);
+            }
+
+            state = [second, third, last, next];
+        }
+
+        self.set_words(state);
     }
 
     /// AESE and AESD: add the round key, move the bytes and replace them.

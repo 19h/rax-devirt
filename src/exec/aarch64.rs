@@ -14,6 +14,7 @@
 use super::{Access, ExecError};
 use crate::cpu::Cpu;
 use crate::environment::{Environment, Key, KeyName};
+use crate::mem::TAG_SPACE;
 use crate::micro::{Family, Reg};
 use crate::word::mask;
 use rax::arm::aarch64::pauth::{PauthKey, PauthKeys};
@@ -21,6 +22,7 @@ use rax::arm::{
     AArch64Config, AArch64Cpu, ArmCpu, ArmError, ArmFeatures, ArmMemory, ArmVersion, CpuExit,
     MemResult, MemoryError, MmioHandler,
 };
+use rax::error::MemoryAccessKind;
 use rax::memory::atomic_ram::RamAtomicOp;
 use rax::user::cpu::aarch64::UserArmMemory;
 use rax::user::mm::AddressSpace;
@@ -42,6 +44,7 @@ struct Log {
     accesses: Vec<Access>,
     /// [`Reg::EXCLUSIVE`].
     mark: u64,
+    tags: BTreeMap<u64, u8>,
 }
 
 /// The two owners are the core and the [`Guest`] around it. They take turns, so
@@ -56,11 +59,18 @@ fn open(log: &SharedLog) -> MutexGuard<'_, Log> {
 fn processor() -> AArch64Config {
     let features = ArmFeatures::armv8_4_base()
         | ArmFeatures::RCPC
+        | ArmFeatures::RCPC3
         | ArmFeatures::SB
         | ArmFeatures::FRINTTS
         | ArmFeatures::BF16
         | ArmFeatures::I8MM
+        | ArmFeatures::SVE
+        | ArmFeatures::RNG
+        | ArmFeatures::MTE
+        | ArmFeatures::SME
         | ArmFeatures::CRYPTO_AES
+        | ArmFeatures::CRYPTO_SM3
+        | ArmFeatures::CRYPTO_SM4
         | ArmFeatures::CRYPTO_SHA1
         | ArmFeatures::CRYPTO_SHA256
         | ArmFeatures::CRYPTO_SHA512
@@ -136,10 +146,31 @@ fn configure(core: &mut AArch64Cpu, environment: &Environment) -> Result<(), Arm
     controls.scr_el3 |= 1 << 16 | 1 << 17;
     core.set_pauth_controls(controls)?;
 
+    // At EL0 the process has access to SVE and SME length arithmetic.
+    let mut system = core.export_sregs();
+    if let Some(state) = system.execution.as_mut() {
+        if environment.exception_vectors {
+            // EL2 and EL3 implemented, AArch64 lower levels, nonsecure EL2.
+            let id = &mut state.sysregs.id_aa64pfr0_el1;
+            *id = (*id & !0xff00) | 0x1100;
+            state.sysregs.scr_el3 |= 1 | (1 << 10);
+            state.sysregs.hcr_el2 |= 1 << 31;
+        }
+        state.sysregs.el1.cpacr |= (3 << 16) | (3 << 24);
+        let [random, reseeded] = environment.random_replies.unwrap_or_default();
+        state.sysregs.rndr = random;
+        state.sysregs.rndrrs = reseeded;
+        // CPTR_EL3 (S3_6_C1_C1_2) also gates these operations with EZ and ESM.
+        let cptr = state.sysregs.impl_defined.entry(0xf08a).or_default();
+        *cptr |= (1 << 8) | (1 << 12);
+    }
+    core.import_sregs(&system)?;
+
     // The upper byte of the address of an instruction always counts.
-    let ignores_top_byte = environment.ignores_top_byte;
+    let ignores_top_byte = environment.data_ignores_top_byte();
     core.set_el0_top_byte_ignore(ignores_top_byte, ignores_top_byte);
     core.set_counter_frequency(environment.counter_frequency);
+    core.set_wide_vectors(environment.wide_vectors);
 
     Ok(())
 }
@@ -147,6 +178,9 @@ fn configure(core: &mut AArch64Cpu, environment: &Environment) -> Result<(), Arm
 /// A thread that runs AArch64 instructions.
 pub(super) struct Guest {
     core: AArch64Cpu,
+    suspend_on_wait: bool,
+    exception_vectors: bool,
+    invalid_mode: bool,
     log: SharedLog,
     /// Instructions executed, which the system counter shows.
     steps: u64,
@@ -156,6 +190,7 @@ impl Guest {
     pub(super) fn new(space: &AddressSpace, environment: &Environment) -> Result<Guest, ExecError> {
         let log = SharedLog::default();
         let memory = Recorder {
+            tagged: environment.checked_tags.then(|| space.clone()),
             memory: UserArmMemory::new(space.clone()),
             log: log.clone(),
             atomics_within_16_bytes: environment.atomics_within_16_bytes,
@@ -169,6 +204,9 @@ impl Guest {
 
         Ok(Guest {
             core,
+            suspend_on_wait: environment.suspend_on_wait,
+            exception_vectors: environment.exception_vectors,
+            invalid_mode: false,
             log,
             steps: 0,
         })
@@ -176,6 +214,14 @@ impl Guest {
 
     pub(super) fn pc(&self) -> u64 {
         self.core.get_pc()
+    }
+
+    pub(super) fn read_tags(&self, start: u64, out: &mut [u8]) {
+        let log = open(&self.log);
+        for (index, byte) in out.iter_mut().enumerate() {
+            let address = start + index as u64;
+            *byte = log.tags.get(&address).copied().unwrap_or_default();
+        }
     }
 
     pub(super) fn set_state(&mut self, cpu: &Cpu) {
@@ -187,8 +233,22 @@ impl Guest {
         for n in 0..32 {
             let (low, high) = (cpu.reg(Reg::v(n, 0)), cpu.reg(Reg::v(n, 1)));
             core.set_simd(n, u128::from(high) << 64 | u128::from(low));
+            let low = cpu.reg(Reg::z(n, 2));
+            let high = cpu.reg(Reg::z(n, 3));
+            core.set_z_upper(n, u128::from(high) << 64 | u128::from(low));
         }
         core.set_current_sp(cpu.reg(Reg::SP));
+        for n in 0..16 {
+            core.set_sve_pred(usize::from(n), cpu.reg(Reg::predicate(n)) as u32);
+        }
+        core.set_sve_ffr(cpu.reg(Reg::FFR) as u32);
+        let rows = std::array::from_fn(|row| {
+            let low = cpu.reg(Reg::za(row as u8, 0));
+            let high = cpu.reg(Reg::za(row as u8, 1));
+
+            u128::from(high) << 64 | u128::from(low)
+        });
+        core.restore_streaming_state(cpu.reg(Reg::SVCR) as u8, rows);
         core.set_tpidr_el0(cpu.reg(Reg::TPIDR_EL0));
         core.set_tpidrro_el0(cpu.reg(Reg::TPIDRRO_EL0));
         core.set_fpcr_value(cpu.reg(Reg::FPCR) as u32);
@@ -199,6 +259,17 @@ impl Guest {
         assert!(stays, "the core runs a program");
 
         core.set_nzcv_bits((cpu.nzcv() >> 28) as u8);
+        if self.exception_vectors {
+            let mode = cpu.reg(Reg::MODE);
+            let mut stacks = std::array::from_fn(|el| cpu.reg(Reg::stack(el as u8)));
+            stacks[(mode >> 2 & 3) as usize] = cpu.reg(Reg::SP);
+            let pstate = cpu.nzcv() | cpu.reg(Reg::DIT) | cpu.reg(Reg::DAIF) | mode;
+            self.invalid_mode = core.restore_exception_state(pstate, stacks).is_err();
+            for el in 1..=3 {
+                let values = std::array::from_fn(|i| cpu.reg(Reg::bank(el, i as u8)));
+                core.restore_exception_bank(el, values);
+            }
+        }
         core.set_pc(cpu.pc);
         open(&self.log).mark = cpu.reg(Reg::EXCLUSIVE);
     }
@@ -206,6 +277,21 @@ impl Guest {
     pub(super) fn state(&self) -> Cpu {
         let mut cpu = state(&self.core);
         cpu.set(Reg::EXCLUSIVE, open(&self.log).mark);
+        if self.exception_vectors {
+            let pstate = self.core.pstate_bits();
+            cpu.set(Reg::MODE, pstate & 31);
+            cpu.set(Reg::DAIF, pstate & 0x3c0);
+            for (el, sp) in (0..).zip(self.core.banked_stacks()) {
+                if el != (pstate >> 2 & 3) as u8 {
+                    cpu.set(Reg::stack(el), sp);
+                }
+            }
+            for el in 1..=3 {
+                for (i, value) in (0..).zip(self.core.exception_bank(el)) {
+                    cpu.set(Reg::bank(el, i), value);
+                }
+            }
+        }
 
         cpu
     }
@@ -216,8 +302,31 @@ impl Guest {
         self.core.set_generic_counter(self.steps);
         self.steps += 1;
 
-        let why = match self.core.step_user_pauth(false) {
+        if self.invalid_mode {
+            return Err(ExecError::Stopped {
+                pc,
+                why: "unsupported exception mode".into(),
+            });
+        }
+        let result = if self.exception_vectors {
+            self.core.step_with_vectors()
+        } else {
+            self.core.step_user_pauth(false)
+        };
+        let why = match result {
             Ok(CpuExit::Continue) => return Ok(()),
+            Ok(exit @ (CpuExit::Wfe | CpuExit::Wfi)) => {
+                if self.suspend_on_wait {
+                    let instruction = if exit == CpuExit::Wfe { "WFE" } else { "WFI" };
+
+                    return Err(ExecError::Suspended { pc, instruction });
+                }
+
+                // The default single-thread replay supplies an immediate wake.
+                self.core.clear_wait();
+
+                return Ok(());
+            }
             Ok(exit) => format!("{exit:x?}"),
             Err(error) => error.to_string(),
         };
@@ -249,7 +358,13 @@ impl Guest {
 
 /// True for a load or store of SIMD registers.
 fn is_vector_transfer(word: u32) -> bool {
+    if matches!(word & 0xffc0_a000, 0x8580_0000 | 0xe580_0000) {
+        return true;
+    }
+
     word >> 25 & 0b111 == 0b110
+        && word & 0xbfbf_fc00 != 0x0d01_8400
+        && word & 0x3f20_0c00 != 0x1d00_0800
 }
 
 /// How the address of an access has to be aligned.
@@ -274,7 +389,16 @@ impl Alignment {
         let is_ordered_unscaled = class == 0b01_1001 && word & 0x0020_0c00 == 0;
         let is_atomic_operation = class == 0b11_1000 && word & 0x0020_0c00 == 0x0020_0000;
 
-        if is_ordered_unscaled || is_atomic_operation {
+        if word & 0xbfbf_fc00 == 0x0d01_8400 {
+            return Alignment::Atomic(8);
+        }
+
+        if word & 0x3f20_0c00 == 0x1d00_0800 {
+            return Alignment::Atomic(if bit(23) { 16 } else { bytes });
+        }
+
+        let indexed = word & 0xbfbf_fc00 == 0x9980_0800 || word & 0xbfa0_ec00 == 0x9900_0800;
+        if indexed || is_ordered_unscaled || is_atomic_operation {
             return Alignment::Atomic(bytes);
         }
 
@@ -380,8 +504,21 @@ pub(crate) fn state(core: &AArch64Cpu) -> Cpu {
         let vector = core.get_simd(n);
         cpu.set(Reg::v(n, 0), vector as u64);
         cpu.set(Reg::v(n, 1), (vector >> 64) as u64);
+        let upper = core.z_upper(n);
+        cpu.set(Reg::z(n, 2), upper as u64);
+        cpu.set(Reg::z(n, 3), (upper >> 64) as u64);
     }
     cpu.set(Reg::SP, core.current_sp());
+    for n in 0..16 {
+        let bits = core.sve_pred(usize::from(n));
+        cpu.set(Reg::predicate(n), u64::from(bits));
+    }
+    cpu.set(Reg::FFR, u64::from(core.sve_ffr()));
+    cpu.set(Reg::SVCR, core.svcr().into());
+    for (row, &bits) in (0..).zip(core.za_rows()) {
+        cpu.set(Reg::za(row, 0), bits as u64);
+        cpu.set(Reg::za(row, 1), (bits >> 64) as u64);
+    }
     cpu.set(Reg::TPIDR_EL0, core.tpidr_el0());
     cpu.set(Reg::TPIDRRO_EL0, core.tpidrro_el0());
     cpu.set(Reg::FPCR, u64::from(core.fpcr_value()));
@@ -400,6 +537,7 @@ fn mark_of(addr: u64, bytes: usize) -> u64 {
 /// The memory of a process with a record of what an instruction did to it.
 #[derive(Debug)]
 struct Recorder {
+    tagged: Option<AddressSpace>,
     memory: UserArmMemory,
     log: SharedLog,
     atomics_within_16_bytes: bool,
@@ -421,9 +559,27 @@ impl Recorder {
 
     /// Fail if the instruction must not access this address.
     fn check_alignment(&self, addr: u64) -> MemResult<()> {
-        let word = open(&self.log).word;
+        let log = open(&self.log);
+        let word = log.word;
+        if word & 0x3fa0_0c00 == 0x1d80_0800 && !log.accesses.is_empty() {
+            return Ok(());
+        }
 
-        Alignment::of(word).check(addr, self.atomics_within_16_bytes)
+        let alignment = Alignment::of(word);
+        alignment.check(addr, self.atomics_within_16_bytes)?;
+        if word & 0xbfa0_ec00 == 0x9900_0800 && log.accesses.is_empty() {
+            // Validate both elements before the first store becomes visible.
+            let bytes = 1 << (word >> 30);
+            let highest_first = word & 0x0040_1000 == 0;
+            let other = if highest_first {
+                addr.wrapping_sub(bytes)
+            } else {
+                addr.wrapping_add(bytes)
+            };
+            alignment.check(other, self.atomics_within_16_bytes)?;
+        }
+
+        Ok(())
     }
 
     /// Read and record, in parts of up to eight bytes.
@@ -475,9 +631,88 @@ fn halves(bytes: &[u8]) -> (u64, u64) {
     (number(low), number(high))
 }
 
+fn tag_abort(write: bool, status: u32) -> ArmError {
+    ArmError::ArchitecturalException {
+        ec: 0x24,
+        iss: status | (u32::from(write) << 6),
+        target_el: Some(1),
+    }
+}
+
 /// There is one thread, so an ordered or atomic access is a plain one with an
 /// aligned address.
 impl ArmMemory for Recorder {
+    fn allocation_tag(&self, address: u64) -> Result<u8, ArmError> {
+        let Some(space) = &self.tagged else {
+            return Ok(0);
+        };
+        let data = address & 0x00ff_ffff_ffff_fff0;
+        space
+            .translate(data, MemoryAccessKind::Read)
+            .map_err(|_| tag_abort(false, 4))?;
+        let slot = TAG_SPACE | data;
+        let tag = open(&self.log).tags.get(&slot).copied().unwrap_or_default();
+        self.record(false, slot, &[tag]);
+
+        Ok(tag)
+    }
+
+    fn set_allocation_tag(&mut self, address: u64, tag: u8) -> Result<(), ArmError> {
+        let Some(space) = &self.tagged else {
+            return Ok(());
+        };
+        if address & 15 != 0 {
+            return Err(tag_abort(true, 0x21));
+        }
+
+        let data = address & 0x00ff_ffff_ffff_ffff;
+        space
+            .translate(data, MemoryAccessKind::Write)
+            .map_err(|_| tag_abort(true, 0xf))?;
+        let slot = TAG_SPACE | data;
+        open(&self.log).tags.insert(slot, tag);
+        self.record(true, slot, &[tag]);
+
+        Ok(())
+    }
+
+    fn check_tags(&self, address: u64, bytes: usize, write: bool) -> Result<(), ArmError> {
+        if self.tagged.is_none() {
+            return Ok(());
+        }
+
+        let mut log = open(&self.log);
+        let word = log.word;
+        if word & 0xff20_0000 == 0xd920_0000 || word & 0xfe40_0000 == 0x6800_0000 {
+            return Ok(());
+        }
+
+        let logical = (address >> 56) as u8 & 15;
+        for offset in [0, bytes - 1] {
+            let at = address.wrapping_add(offset as u64);
+            let slot = TAG_SPACE | (at & 0x00ff_ffff_ffff_fff0);
+            let tag = log.tags.get(&slot).copied().unwrap_or_default();
+            if logical != tag {
+                return Err(tag_abort(write, 0x11));
+            }
+
+            let read = Access {
+                write: false,
+                addr: slot,
+                size: 1,
+                value: tag.into(),
+            };
+            // Report the checks of both halves before the stores of a pair.
+            let position = log.accesses.partition_point(|access| !access.write);
+            log.accesses.insert(position, read);
+            if bytes == 1 {
+                break;
+            }
+        }
+
+        Ok(())
+    }
+
     fn read(&self, addr: u64, buf: &mut [u8]) -> MemResult<()> {
         self.check_alignment(addr)?;
         self.memory.read(addr, buf)?;
@@ -679,7 +914,16 @@ mod tests {
         let control = [Reg::FPCR, Reg::FPSR, Reg::DIT];
 
         for (n, reg) in Family::Aarch64.registers().enumerate() {
-            if !control.contains(&reg) {
+            if reg.0 >= Reg::MODE.0 {
+                continue;
+            }
+
+            if reg == Reg::SVCR {
+                cpu.set(reg, 3);
+            } else if matches!(reg, Reg(153..=169)) {
+                // At VL=128 each predicate and the FFR have 16 bits.
+                cpu.set(reg, 0x8000 | n as u64);
+            } else if !control.contains(&reg) {
                 cpu.set(reg, 0x1234_5678_0000 + n as u64);
             }
         }
@@ -743,12 +987,45 @@ mod tests {
     }
 
     #[test]
+    fn pending_wait_suspends_at_the_instruction_boundary() {
+        let (mut image, cpu) = guest(&[0xd503_207f]);
+        image.set_environment(Environment {
+            suspend_on_wait: true,
+            ..Environment::default()
+        });
+        let mut executor = Executor::new(&image, &cpu).unwrap();
+
+        let error = executor.start().step().unwrap_err();
+
+        assert!(matches!(error, ExecError::Suspended { pc: CODE, .. }));
+        assert_eq!(executor.pc(), CODE + 4);
+    }
+
+    #[test]
+    fn fixed_random_replies_include_failure_flags() {
+        let (mut image, cpu) = guest(&[0xd53b_2400, 0xd53b_2421]);
+        image.set_environment(Environment {
+            random_replies: Some([0x1234, 0]),
+            ..Environment::default()
+        });
+        let mut executor = Executor::new(&image, &cpu).unwrap();
+        let mut session = executor.start();
+
+        session.step().unwrap();
+        assert_eq!(session.state().reg(Reg::x(0)), 0x1234);
+        assert_eq!(session.state().nzcv(), 0);
+
+        session.step().unwrap();
+        assert_eq!(session.state().reg(Reg::x(1)), 0);
+        assert_eq!(session.state().nzcv(), 1 << 30);
+    }
+
+    #[test]
     fn faults_and_system_calls_stop_the_run() {
         for (what, word, address) in [
             ("svc #0", 0xd400_0001, DATA),
             ("brk #0", 0xd420_0000, DATA),
             ("udf #0", 0x0000_0000, DATA),
-            ("wfi", 0xd503_207f, DATA),
             ("a store to code", 0xb900_0001, CODE),
             ("a store to nothing", 0xb900_0001, 0x10),
             ("ldar w1, [x0]", 0x88df_fc01, DATA + 2),

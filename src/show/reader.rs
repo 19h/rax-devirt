@@ -150,7 +150,7 @@ impl Tree<'_> {
             "{" => widths.sum(),
             "?" => widths.skip(1).flatten().next(),
             _ if sign.starts_with("hash_") => Some(64),
-            _ if sign.starts_with("aes_") => Some(32),
+            _ if polynomial_operation(sign).is_some_and(|op| !op.is_product()) => Some(32),
             // zext64 and rom32
             _ if sign.ends_with(|c: char| c.is_ascii_digit()) => {
                 let digits = sign.trim_start_matches(|c: char| c.is_ascii_lowercase());
@@ -516,7 +516,8 @@ fn grow(g: &mut Graph, rng: &mut Rng, all: &mut Vec<TermId>, float: &[Calculatio
         return;
     }
     if rng.below(12) == 0 {
-        let op = PolynomialOp::ALL[rng.below(6) as usize];
+        let count = PolynomialOp::ALL.len() as u64;
+        let op = PolynomialOp::ALL[rng.below(count) as usize];
         let (a, b) = match op.is_product() {
             true => (a, other(g, rng, w)),
             false => {

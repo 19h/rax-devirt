@@ -14,6 +14,7 @@
 //! original one, because its products have some values, too. The opposite does
 //! not follow.
 
+use crate::float::{Calculation, FloatOp, Format, Mode};
 use crate::polynomial::PolynomialOp;
 use crate::term::{Graph, LeafId, NoRom, Node, TermId};
 use crate::word::{BinOp, TerOp, UnOp};
@@ -38,6 +39,8 @@ pub fn generalize(g: &Graph, wanted: &[TermId]) -> Option<(Graph, Vec<TermId>)> 
         return None;
     }
     let mut changed = false;
+    let mut bounds = vec![None; g.len()];
+    let mut facts = Vec::new();
     let mut graph = Graph::new(Arc::new(NoRom));
     let mut wanted = graph.replace(g, wanted, |new, t| {
         let node = g.node(t);
@@ -52,14 +55,152 @@ pub fn generalize(g: &Graph, wanted: &[TermId]) -> Option<(Graph, Vec<TermId>)> 
             let open = new.constant(w, crate::word::mask(w) & !known.zeros);
             let ones = new.constant(w, known.ones);
             let any = new.bin(BinOp::And, any, open);
-            new.bin(BinOp::Or, any, ones)
+            let result = new.bin(BinOp::Or, any, ones);
+            if w == 64 {
+                let range = arithmetic_bounds(node, |child| {
+                    bounds[child.index()].unwrap_or_else(|| g.bounds(child))
+                });
+                bounds[t.index()] = range;
+                if let Some(interval) = range {
+                    constrain_range(new, result, interval, &mut facts);
+                }
+            }
+
+            result
         })
     });
+    wanted.extend(facts);
     let mut left = WORK;
     while let Some((next, terms)) = name_a_sum(&graph, &wanted, &mut left) {
         (graph, wanted, changed) = (next, terms, true);
     }
     changed.then_some((graph, wanted))
+}
+
+type Interval = (u64, u64);
+
+fn constrain_range(g: &mut Graph, value: TermId, (low, high): Interval, facts: &mut Vec<TermId>) {
+    if low > 0 {
+        let minimum = g.constant(64, low);
+        let below = g.bin(BinOp::Ult, value, minimum);
+        facts.push(g.un(UnOp::Not, below));
+    }
+
+    if high < u64::MAX {
+        let maximum = g.constant(64, high);
+        let above = g.bin(BinOp::Ult, maximum, value);
+        facts.push(g.un(UnOp::Not, above));
+    }
+}
+
+/// Signed order agrees with unsigned order within either sign. Keep an
+/// interval only if truncation maps it to one contiguous unsigned range.
+fn signed_corners(
+    left: Interval,
+    right: Interval,
+    calculate: impl Fn(i128, i128) -> Option<i128>,
+) -> Option<Interval> {
+    if left.0 as i64 > left.1 as i64 || right.0 as i64 > right.1 as i64 {
+        return None;
+    }
+
+    let mut low = i128::MAX;
+    let mut high = i128::MIN;
+    for a in [left.0, left.1] {
+        for b in [right.0, right.1] {
+            let value = calculate(a as i64 as i128, b as i64 as i128)?;
+            low = low.min(value);
+            high = high.max(value);
+        }
+    }
+
+    (low >> 64 == high >> 64).then_some((low as u64, high as u64))
+}
+
+/// Enclose a result before replacing it with a variable. Never truncate a
+/// bound across a wrap, even when both endpoint residues happen to be small.
+fn arithmetic_bounds(node: Node, of: impl Fn(TermId) -> Interval) -> Option<Interval> {
+    match node {
+        Node::Float { what, a, b, .. } if what.format == Format::Double => {
+            double_bounds(what, of(a), of(b))
+        }
+        Node::Bin { op, a, b, .. } => {
+            let (left, right) = (of(a), of(b));
+            let low = u128::from(left.0) * u128::from(right.0);
+            let high = u128::from(left.1) * u128::from(right.1);
+
+            match op {
+                BinOp::MulHiU => Some(((low >> 64) as u64, (high >> 64) as u64)),
+                BinOp::MulHiS => signed_corners(left, right, |a, b| Some((a * b) >> 64)),
+                BinOp::Mul if low >> 64 == high >> 64 => Some((low as u64, high as u64)),
+                BinOp::Mul => signed_corners(left, right, |a, b| Some(a * b)),
+                _ => None,
+            }
+        }
+        Node::Ter { op, a, b, c, .. } => {
+            let (high, low, divisor) = (of(a), of(b), of(c));
+            if divisor.0 == 0 {
+                return None;
+            }
+
+            let wide = |hi: u64, lo: u64| u128::from(hi) << 64 | u128::from(lo);
+
+            match op {
+                TerOp::DivQU if high.1 < divisor.0 => {
+                    let least = wide(high.0, low.0) / u128::from(divisor.1);
+                    let most = wide(high.1, low.1) / u128::from(divisor.0);
+
+                    Some((least as u64, most as u64))
+                }
+                TerOp::DivRU => Some((0, divisor.1 - 1)),
+                TerOp::DivQS if high.0 == high.1 => {
+                    let upper = i128::from(high.0) << 64;
+
+                    signed_corners(low, divisor, |bits, denominator| {
+                        let numerator = upper | i128::from(bits as u64);
+
+                        numerator.checked_div(denominator)
+                    })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// On a finite interval of one sign, bit order is monotone (reversed for
+/// negatives). Products and quotients attain extrema at corners. Evaluate
+/// those corners using the guest's rounding, independent of host FP state.
+fn double_bounds(what: Calculation, left: Interval, right: Interval) -> Option<Interval> {
+    const SIGN: u64 = 1 << 63;
+    const INFINITY: u64 = 0x7ff0_0000_0000_0000;
+    let finite = |(low, high): Interval| (low ^ high) & SIGN == 0 && high & !SIGN < INFINITY;
+    if !finite(left) || what.mode.0 & (Mode::FLUSH | Mode::ODD) != 0 {
+        return None;
+    }
+
+    let evaluate = |a, b| what.value([a, b, 0]);
+    match what.op {
+        FloatOp::Sqrt if left.1 < SIGN => Some((evaluate(left.0, 0), evaluate(left.1, 0))),
+        FloatOp::Mul | FloatOp::Div if finite(right) => {
+            if what.op == FloatOp::Div && right.0 & !SIGN == 0 {
+                return None;
+            }
+
+            let (mut low, mut high) = (u64::MAX, 0);
+            for a in [left.0, left.1] {
+                for b in [right.0, right.1] {
+                    let value = evaluate(a, b);
+                    low = low.min(value);
+                    high = high.max(value);
+                }
+            }
+
+            Some((low, high))
+        }
+        _ => None,
+    }
 }
 
 /// A product, a division, floating-point arithmetic or a substitution of AES
@@ -70,7 +211,9 @@ pub(crate) fn is_product(node: Node) -> bool {
         Node::Raised { .. } => true,
         Node::Polynomial { op, w, .. } => match op {
             PolynomialOp::CarrylessProduct | PolynomialOp::CarrylessProductHigh => w > SHORT,
-            PolynomialOp::AesSubstitute | PolynomialOp::AesInverseSubstitute => true,
+            PolynomialOp::AesSubstitute
+            | PolynomialOp::AesInverseSubstitute
+            | PolynomialOp::Sm4Substitute => true,
             PolynomialOp::AesMix | PolynomialOp::AesInverseMix => false,
         },
         Node::Bin { op, w, .. } => {
@@ -220,6 +363,19 @@ mod tests {
         *s ^= *s << 25;
         *s ^= *s >> 27;
         s.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    #[test]
+    fn signed_bounds_keep_negative_results_and_refuse_wraps() {
+        let negative = ((-20i64) as u64, (-10i64) as u64);
+        let divisor = (2, 5);
+        let quotient = signed_corners(negative, divisor, i128::checked_div);
+        assert_eq!(quotient, Some(((-10i64) as u64, (-2i64) as u64)));
+        assert_eq!(signed_corners(negative, (0, 1), i128::checked_div), None);
+        for range in [(0, u64::MAX), (1, 1 << 62)] {
+            let product = signed_corners(range, divisor, i128::checked_mul);
+            assert_eq!(product, None);
+        }
     }
 
     #[test]

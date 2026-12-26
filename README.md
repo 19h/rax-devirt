@@ -203,16 +203,31 @@ this order.
   to `v31.1` for the low and high halves of the SIMD registers. On the command
   line `w0` to `w30` have four bytes, and `fp` and `lr` are other names of `x29`
   and `x30`. `fpcr`, `fpsr` and `dit` can be set for the start but are neither
-  inputs nor outputs.
+  inputs nor outputs. The low two words of `z0` to `z31` alias the corresponding
+  `v` register. Set `wide_vectors = true` in the manifest's `[environment]`
+  table to enable words `.2` and `.3`. Initialize `p0` through `p15` and `ffr`
+  with one bit per vector byte. At VL=128, `svcr` holds SM and ZA in bits 0
+  and 1. `za0.0` through `za15.1` name the two words of each ZA row.
 - **Flags** are set with `--nzcv`, or with `nzcv` in a manifest in place of
   `rflags`. N, Z, C and V are bits 31 to 28. Reports for AArch64 have
   `"architecture": "aarch64"`, `nzcv` and `environment`. Those for x86 are as
   before.
 - **Instructions** that translate are those on integers, SIMD, floating point,
   the atomics of ARMv8.1, exclusive loads and stores, AES, SHA-1, SHA-2, SHA-3,
-  and pointer authentication. SVE, SME, memory tagging and a few others are
-  refused with an error that names the instruction. See the
-  [known limits](DESIGN.md#known-limits).
+  SM3, SM4, pointer authentication, selected integer SVE and streaming SME
+  operations, ordered transfers and tag arithmetic. See the
+  [instruction and state limits](DESIGN.md#known-limits).
+- **Replay controls** in `[environment]` are optional. `checked_tags = true`
+  enables allocation tags and synchronous checking on scalar memory accesses.
+  Tags start at zero. `random_replies = [42, 0]` gives RNDR a fixed result and
+  makes RNDRRS report failure. Omission makes both fail. Untimed waits wake
+  immediately unless `suspend_on_wait = true`, which reports a pending wait.
+  Timed waits retire immediately.
+- **Exception vectors** are enabled with `exception_vectors = true`. Set
+  `mode` in `[registers]` to 0, 5, 9 or 13 for EL0t, EL1h, EL2h or EL3h.
+  Initialize the active stack with `sp` and inactive stacks with `sp_el0`
+  through `sp_el3`. Map handler code and set `vbar_el1`, `vbar_el2` or
+  `vbar_el3` for synchronous calls. Addresses remain flat.
 - **Mach-O** files are loaded thin or from a universal file, with the pointers
   that dyld would put into them. Encrypted files, object files, and files of a
   kernel or of the shared cache are refused.

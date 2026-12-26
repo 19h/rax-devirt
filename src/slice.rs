@@ -104,7 +104,7 @@ pub struct Recording {
     /// Position in `code` of every instruction executed.
     steps: Vec<u32>,
     /// Address of every load and store, in order.
-    addresses: Vec<u64>,
+    addresses: Vec<Option<u64>>,
     /// Every undefined and external value, in order.
     choices: Vec<u64>,
     /// For each step that computes with an input, one bit for each temporary
@@ -318,7 +318,19 @@ impl Recording {
                 unknown.insert(steps.len(), bits);
             }
             steps.push(at);
-            addresses.extend(machine.accesses.iter().map(|a| a.addr));
+            let count = code[at as usize].accesses;
+            if count == machine.accesses.len() {
+                addresses.extend(machine.accesses.iter().map(|a| Some(a.addr)));
+            } else {
+                let mut actual = machine.accesses.iter();
+                for op in &micro.ops {
+                    if let Uop::Load { active, .. } | Uop::Store { active, .. } = *op {
+                        let enabled = active.is_none_or(|bit| machine.predicate_value(bit));
+                        addresses.push(enabled.then(|| actual.next().expect("active access").addr));
+                    }
+                }
+                assert!(actual.next().is_none());
+            }
             if code[at as usize].choices == 0 {
                 return;
             }
@@ -458,7 +470,7 @@ struct Walk<'a> {
     need: &'a mut [u64],
     state: &'a mut Bits,
     /// Of the accesses that are not walked over yet.
-    addresses: &'a [u64],
+    addresses: &'a [Option<u64>],
     /// Does the run depend on a decision, address or operand of this one?
     dependent: bool,
     slice: &'a mut Slice,
@@ -497,7 +509,7 @@ impl Walk<'_> {
         bits
     }
 
-    fn next_address(&mut self) -> u64 {
+    fn next_address(&mut self) -> Option<u64> {
         let (&last, rest) = self.addresses.split_last().expect("counted with the code");
         self.addresses = rest;
         last
@@ -558,8 +570,18 @@ impl Walk<'_> {
                         writes = true;
                     }
                 }
-                Uop::Store { addr, src, size } => {
-                    let at = self.next_address();
+                Uop::Store {
+                    addr,
+                    src,
+                    size,
+                    active,
+                } => {
+                    if decisions && let Some(bit) = active {
+                        self.pin(bit, 1);
+                    }
+                    let Some(at) = self.next_address() else {
+                        continue;
+                    };
                     let bits = self.state.take(at, size);
                     self.want(src, bits);
                     writes |= bits != 0;
@@ -567,8 +589,18 @@ impl Walk<'_> {
                         self.pin(addr, u64::MAX);
                     }
                 }
-                Uop::Load { dst, addr, size } => {
-                    let at = self.next_address();
+                Uop::Load {
+                    dst,
+                    addr,
+                    size,
+                    active,
+                } => {
+                    if decisions && let Some(bit) = active {
+                        self.pin(bit, 1);
+                    }
+                    let Some(at) = self.next_address() else {
+                        continue;
+                    };
                     let bits = self.result(dst);
                     if bits != 0 {
                         self.state.add(at, size, bits);
@@ -700,9 +732,9 @@ impl Walk<'_> {
                     let bits = self.computed(dst);
                     let bits = match op {
                         PolynomialOp::CarrylessProduct => up_to(bits),
-                        PolynomialOp::AesSubstitute | PolynomialOp::AesInverseSubstitute => {
-                            whole_bytes(bits)
-                        }
+                        PolynomialOp::AesSubstitute
+                        | PolynomialOp::AesInverseSubstitute
+                        | PolynomialOp::Sm4Substitute => whole_bytes(bits),
                         _ => if_any(bits, mask(w)),
                     };
                     self.want(a, bits);
@@ -909,9 +941,29 @@ impl<'a> Run<'a> {
                     (dst, raised.into())
                 }
                 Uop::Polynomial { op, w, dst, a, b } => (dst, polynomial::value(op, w, n(a), n(b))),
-                Uop::Load { dst, addr, size } => (dst, self.load(address(addr), size)),
-                Uop::Store { addr, src, size } => {
-                    self.store(address(addr), size, n(src));
+                Uop::Load {
+                    dst,
+                    addr,
+                    size,
+                    active,
+                } => {
+                    let value = if active.is_none_or(|bit| address(bit) != 0) {
+                        self.load(address(addr), size)
+                    } else {
+                        0
+                    };
+
+                    (dst, value)
+                }
+                Uop::Store {
+                    addr,
+                    src,
+                    size,
+                    active,
+                } => {
+                    if active.is_none_or(|bit| address(bit) != 0) {
+                        self.store(address(addr), size, n(src));
+                    }
                     continue;
                 }
                 Uop::Set { reg, src } => {
@@ -945,7 +997,11 @@ impl<'a> Run<'a> {
             match *op {
                 Uop::Set { reg, .. } => self.regs[reg.0 as usize] = value,
                 Uop::SetFlag { flag, .. } => self.set_flag(flag, value),
-                Uop::Store { addr, size, .. } => self.store(real[addr as usize], size, value),
+                Uop::Store {
+                    addr, size, active, ..
+                } if active.is_none_or(|bit| real[bit as usize] != 0) => {
+                    self.store(real[addr as usize], size, value);
+                }
                 _ => {}
             }
         }
@@ -1006,7 +1062,7 @@ impl Recording {
         }
         for r in 0..Reg::COUNT {
             if (real.regs[r] ^ ours.regs[r]) & self.wanted.regs[r] != 0 {
-                return Err(format!("{} is different at the end", Reg(r as u8)));
+                return Err(format!("{} is different at the end", Reg(r as u16)));
             }
         }
         for (start, len) in self.wanted.memory() {
@@ -1047,6 +1103,54 @@ mod tests {
 
     const CODE: u64 = 0x20_0000;
     const DATA: u64 = 0x30_0000;
+
+    #[test]
+    fn predicated_memory_leaves_inactive_lanes_unmapped() {
+        let words = [
+            0x25a3_1fe0u32, // WHILELO P0.S, XZR, X3
+            0xa540_a020,    // LD1W {Z0.S}, P0/Z, [X1]
+            0xe540_e040,    // ST1W {Z0.S}, P0, [X2]
+        ];
+        let text = format!(
+            r#"
+                name = "predicated"
+                about = ""
+                elf = ""
+                sha256 = ""
+                start = {CODE}
+                stop = {}
+                nzcv = 0
+                registers = {{ x1 = {}, x2 = {DATA}, x3 = 1 }}
+                environment = {{ wide_vectors = true }}
+                input = [
+                    {{ name = "count", reg = ["x3"], size = 8 }},
+                    {{ name = "data", mem = {}, size = 4 }}
+                ]
+                output = [{{ name = "result", mem = {DATA}, size = 4 }}]
+            "#,
+            CODE + 12,
+            DATA + 4092,
+            DATA + 4092,
+        );
+        let manifest = toml::from_str::<Manifest>(&text).unwrap();
+        let mut image = Image::for_isa(crate::mem::Isa::Aarch64);
+        image.map_zero(CODE, 4096, Prot::CODE);
+        image.map_zero(DATA, 4096, Prot::DATA);
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        image.write(CODE, &code).unwrap();
+        image.write(DATA + 4092, &[1, 2, 3, 4]).unwrap();
+        let mut fixture = Fixture::from_image(manifest, Path::new("predicated"), image).unwrap();
+
+        let recording = Recording::new(&fixture, 3).unwrap();
+        assert_eq!(recording.addresses.iter().flatten().count(), 2);
+        for follow in Follow::ALL {
+            let slice = recording.slice(follow);
+            recording.check(&slice, 42).unwrap();
+        }
+
+        fixture.set_word("count", 2).unwrap();
+        assert!(Recording::new(&fixture, 3).is_err());
+    }
 
     fn load(name: &str) -> Fixture {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");

@@ -24,6 +24,10 @@ use std::sync::Arc;
 pub(crate) mod distant;
 
 pub const PAGE: usize = 4096;
+/// Internal byte addresses for MTE tags. Data pointers lose their top
+/// byte before translation and cannot alias this space. Keeping the page
+/// offset lets tags follow data permissions and the existing undo log.
+pub(crate) const TAG_SPACE: u64 = 1 << 60;
 const OFFSET: u64 = PAGE as u64 - 1;
 /// Pages that an image from a file may have: 4 GiB.
 const MOST_PAGES: u64 = 1 << 20;
@@ -761,7 +765,15 @@ impl Memory {
         let at = match self.index.get(&n) {
             Some(&at) => at,
             None => {
-                let (bytes, prot) = self.image.page(n)?;
+                let tag_base = TAG_SPACE / PAGE as u64;
+                let (bytes, prot) = if self.image.environment.checked_tags && n & tag_base != 0 {
+                    let (_, mut prot) = self.image.page(n ^ tag_base)?;
+                    prot.exec = false;
+
+                    (&*self.image.zero, prot)
+                } else {
+                    self.image.page(n)?
+                };
                 let at = u32::try_from(self.pages.len()).expect("too many pages");
                 self.pages.push(Box::new(Page {
                     bytes: *bytes,

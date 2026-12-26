@@ -55,6 +55,7 @@ function createInspector(panel, send, format) {
     CarrylessProduct: 'Product without carries',
     CarrylessProductHigh: 'High half of product without carries',
     AesSubstitute: 'AES SubBytes',
+    Sm4Substitute: 'SM4 byte substitution',
     AesInverseSubstitute: 'AES inverse SubBytes',
     AesMix: 'AES MixColumns',
     AesInverseMix: 'AES inverse MixColumns'

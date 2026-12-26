@@ -685,7 +685,7 @@ pub(super) fn compare_terms(
         Place::Reg { reg, lo } => word::extract(cpu.reg(reg), lo, w),
     };
     let mut terms: Vec<Option<TermId>> = Vec::new();
-    terms.extend((0..Reg::COUNT as u8).map(|n| machine.reg_term(Reg(n))));
+    terms.extend((0..Reg::COUNT as u16).map(|n| machine.reg_term(Reg(n))));
     for flag in Flag::ALL {
         let t = machine.flag_term(flag);
         terms.push(t);
@@ -736,7 +736,7 @@ pub(super) fn compare_terms(
     for (n, term) in terms.iter().enumerate() {
         let (name, number, expected) = match n.checked_sub(Reg::COUNT) {
             None => {
-                let reg = Reg(n as u8);
+                let reg = Reg(n as u16);
                 (reg.to_string(), machine.cpu.reg(reg), after.reg(reg))
             }
             Some(i) => {

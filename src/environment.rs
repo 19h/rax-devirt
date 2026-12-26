@@ -158,12 +158,29 @@ pub struct Environment {
     /// A load or store does not look at bits 63 to 56 of its address. The
     /// address of an instruction always counts as a whole.
     pub ignores_top_byte: bool,
+    /// Check logical tags against initially zero allocation tags. Implies
+    /// top-byte ignore for data addresses.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checked_tags: bool,
+    /// Select VL=256 for the direct interpreter. Streaming mode uses SVL=128.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wide_vectors: bool,
+    /// Route synchronous calls through the corresponding exception vectors.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exception_vectors: bool,
     /// An atomic or ordered access can have any address, as long as it stays
     /// within 16 bytes that are aligned. Otherwise it has to be aligned to its
     /// size. Exclusive accesses always do.
     pub atomics_within_16_bytes: bool,
     /// What CNTFRQ_EL0 holds.
     pub counter_frequency: u64,
+    /// Fixed replies for RNDR and RNDRRS in an isolated replay. RAX uses
+    /// zero to report an unavailable number.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub random_replies: Option<[u64; 2]>,
+    /// If true, stop at a pending untimed wait until an event is supplied.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub suspend_on_wait: bool,
 }
 
 impl Default for Environment {
@@ -171,8 +188,13 @@ impl Default for Environment {
         Environment {
             keys: BTreeMap::new(),
             ignores_top_byte: false,
+            checked_tags: false,
+            wide_vectors: false,
+            exception_vectors: false,
             atomics_within_16_bytes: false,
             counter_frequency: COUNTER_FREQUENCY,
+            random_replies: None,
+            suspend_on_wait: false,
         }
     }
 }
@@ -194,8 +216,13 @@ impl Environment {
         Environment {
             keys,
             ignores_top_byte: true,
+            checked_tags: false,
+            wide_vectors: false,
+            exception_vectors: false,
             atomics_within_16_bytes: true,
             counter_frequency: APPLE_COUNTER_FREQUENCY,
+            random_replies: None,
+            suspend_on_wait: false,
         }
     }
 
@@ -231,7 +258,7 @@ impl Environment {
         let Some(key) = self.key(name) else {
             return address;
         };
-        let holds_tag = name.is_for_data() && self.ignores_top_byte;
+        let holds_tag = name.is_for_data() && self.data_ignores_top_byte();
         let bits = if holds_tag {
             BELOW_BIT_55
         } else {
@@ -241,9 +268,13 @@ impl Environment {
         address | key.hash(address, modifier) & bits
     }
 
+    pub(crate) fn data_ignores_top_byte(&self) -> bool {
+        self.ignores_top_byte || self.checked_tags
+    }
+
     /// The address that a load or store through `address` goes to.
     pub fn data_address(&self, address: u64) -> u64 {
-        if self.ignores_top_byte {
+        if self.data_ignores_top_byte() {
             address & crate::word::mask(56)
         } else {
             address
@@ -302,14 +333,15 @@ mod tests {
         let addresses = [0, 0x1_0000_4000, 0x7fff_ffff_fff8, 0xffff_ffff_ffff];
         let modifiers = [0, 0x1234, 0xd9b2 << 48 | 0x1_0000_8010];
 
-        for ignores_top_byte in [false, true] {
+        for (ignores_top_byte, checked_tags) in [(false, false), (true, false), (false, true)] {
             let environment = Environment {
                 ignores_top_byte,
+                checked_tags,
                 ..Environment::apple(Signing::Arm64e)
             };
 
             for name in [KeyName::Ia, KeyName::Ib, KeyName::Da, KeyName::Db] {
-                let has_tag = name.is_for_data() && ignores_top_byte;
+                let has_tag = name.is_for_data() && (ignores_top_byte || checked_tags);
                 let layout = PauthAddressLayout::new(48, has_tag).unwrap();
                 let Key { high, low } = environment.key(name).unwrap();
                 let key = PauthKey { hi: high, lo: low };

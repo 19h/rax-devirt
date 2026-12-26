@@ -485,10 +485,18 @@ impl Fixture {
             let bytes = (64 - value.leading_zeros()).div_ceil(8);
 
             check_register(isa, register, u64::from(bytes))
-                .and_then(|()| check_control_bits(register, value))
+                .and_then(|()| check_environment(&image, register))
+                .and_then(|()| check_control_bits(register, value, image.environment()))
                 .map_err(|error| invalid(path, error))?;
 
             cpu.set(register, value);
+        }
+
+        if image.environment().exception_vectors {
+            let active = (cpu.reg(Reg::MODE) >> 2) as u8;
+            if cpu.reg(Reg::stack(active)) != 0 {
+                return Err(invalid(path, "use sp for the active stack pointer"));
+            }
         }
 
         manifest
@@ -725,6 +733,7 @@ impl Place {
 
             if let Some(image) = image {
                 check_register(image.isa(), register, self.size)?;
+                check_environment(image, register)?;
             }
 
             if possible_bits(register).is_some() || register == Reg::EXCLUSIVE {
@@ -915,14 +924,42 @@ fn possible_bits(reg: Reg) -> Option<u64> {
         Reg::FPCR => Some(FPCR_BITS),
         Reg::FPSR => Some(FPSR_BITS),
         Reg::DIT => Some(DIT_BITS),
+        Reg(153..=169) => Some(0xffff),
+        Reg::SVCR => Some(3),
+        Reg::MODE => Some(13),
+        Reg::DAIF => Some(0x3c0),
+        Reg(269..=290) => Some(u64::MAX),
         _ => None,
     }
 }
 
-fn check_control_bits(reg: Reg, value: u64) -> Result<(), String> {
-    let Some(possible) = possible_bits(reg) else {
+fn check_environment(image: &Image, reg: Reg) -> Result<(), String> {
+    if reg.0 >= Reg::MODE.0 && !image.environment().exception_vectors {
+        return Err(format!("{reg} requires exception_vectors"));
+    }
+
+    if matches!(reg, Reg(170..=233)) && !image.environment().wide_vectors {
+        return Err(format!("{reg} requires wide_vectors"));
+    }
+
+    if matches!(reg, Reg(234..=266)) && image.environment().wide_vectors {
+        return Err(format!("{reg} requires VL=SVL=128"));
+    }
+
+    Ok(())
+}
+
+fn check_control_bits(reg: Reg, value: u64, environment: &Environment) -> Result<(), String> {
+    if reg == Reg::MODE && !matches!(value, 0 | 5 | 9 | 13) {
+        return Err("mode must select EL0t, EL1h, EL2h or EL3h".into());
+    }
+
+    let Some(mut possible) = possible_bits(reg) else {
         return Ok(());
     };
+    if environment.wide_vectors && matches!(reg, Reg(153..=169)) {
+        possible = u64::from(u32::MAX);
+    }
     let bad = value & !possible;
 
     if bad != 0 {

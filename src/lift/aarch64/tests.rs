@@ -177,6 +177,12 @@ impl Rng {
         cpu.set(Reg::FPCR, self.next() & FPCR_BITS);
         cpu.set(Reg::FPSR, self.next() & FPSR_BITS);
         cpu.set(Reg::DIT, self.next() & 1 << 24);
+        if word >> 25 & 15 == 2 {
+            for n in 0..16 {
+                cpu.set(Reg::predicate(n), self.next() & 0xffff);
+            }
+            cpu.set(Reg::FFR, self.next() & 0xffff);
+        }
         cpu.set_nzcv(self.next());
 
         let address = if base < 31 {
@@ -531,6 +537,242 @@ fn seeded(top: u32) -> Rng {
 /// Bits that name the operation. Failures of the same one are shown once.
 fn describe(word: u32) -> String {
     format!("{:#05x}/{:#04x}", word >> 21, word >> 10 & 63)
+}
+
+#[test]
+fn sm4e_matches_the_first_four_rounds_of_the_standard_example() {
+    let environment = Environment::default();
+    let instruction = 0xcec0_8420u32.to_le_bytes();
+    let micro = translate(&environment, CODE, &instruction).unwrap();
+    let Pair {
+        mut exec,
+        mut machine,
+    } = pair(std::slice::from_ref(&micro), &environment, &mut seeded(0));
+    let mut cpu = Cpu::new(Family::Aarch64);
+    cpu.pc = CODE;
+    cpu.set(Reg::v(0, 0), 0x89ab_cdef_0123_4567);
+    cpu.set(Reg::v(0, 1), 0x7654_3210_fedc_ba98);
+    cpu.set(Reg::v(1, 0), 0x4166_2b61_f121_86f9);
+    cpu.set(Reg::v(1, 1), 0x7ba9_2077_5a6a_b19a);
+
+    let mut session = exec.start();
+    assert!(compare(&micro, &mut session, &mut machine, &cpu).unwrap());
+    let result = session.state();
+
+    assert_eq!(result.reg(Reg::v(0, 0)), 0xa18b_4cb2_27fa_d345);
+    assert_eq!(result.reg(Reg::v(0, 1)), 0xcc13_e2ee_11c1_e22a);
+}
+
+#[test]
+fn nested_exception_calls_restore_stacks_flags_and_return_addresses() {
+    let environment = Environment {
+        exception_vectors: true,
+        ..Environment::default()
+    };
+    let words = [
+        0xd400_0061u32, // SVC #3
+        0xd538_4240,    // MRS X0, CurrentEL
+        0xd400_0082,    // HVC #4
+        0xd53c_4021,    // MRS X1, ELR_EL2
+        0xd400_00a3,    // SMC #5
+        0xd53e_5202,    // MRS X2, ESR_EL3
+        0xd69f_03e0,    // ERET
+    ];
+    let mut code = Vec::new();
+    for (index, word) in words.into_iter().enumerate() {
+        let pc = CODE + index as u64 * 4;
+        code.push(translate(&environment, pc, &word.to_le_bytes()).unwrap());
+    }
+
+    let Pair {
+        mut exec,
+        mut machine,
+    } = pair(&code, &environment, &mut seeded(0));
+    let mut session = exec.start();
+    let mut cpu = Cpu::new(Family::Aarch64);
+    cpu.set(Reg::SP, DATA);
+    cpu.set_nzcv(0xa000_0000);
+    for el in 1..=3 {
+        let offset = u64::from(el) << 12;
+        cpu.set(Reg::stack(el), DATA + offset);
+        cpu.set(Reg::bank(el, 3), CODE + offset);
+    }
+
+    let path = [
+        (0, 5),
+        (1, 5),
+        (2, 9),
+        (3, 9),
+        (4, 13),
+        (5, 13),
+        (6, 9),
+        (6, 5),
+        (6, 0),
+    ];
+    for (index, expected) in path {
+        cpu.pc = code[index].pc;
+        let completed = compare(&code[index], &mut session, &mut machine, &cpu);
+        assert_eq!(completed, Ok(true), "instruction {index}");
+        cpu = session.state();
+        assert_eq!(cpu.reg(Reg::MODE), expected);
+        assert_eq!(cpu.reg(Reg::SP), DATA + ((expected >> 2) << 12));
+    }
+
+    assert_eq!(cpu.reg(Reg::x(0)), 4);
+    assert_eq!(cpu.reg(Reg::x(1)), CODE + 12);
+    assert_eq!(cpu.reg(Reg::x(2)), 0x5e00_0005);
+    assert_eq!(cpu.pc, CODE + 4);
+    assert_eq!(cpu.nzcv(), 0xa000_0000);
+    assert_eq!(cpu.reg(Reg::DAIF), 0);
+}
+
+#[test]
+fn wide_predicates_select_both_segments() {
+    let environment = Environment {
+        wide_vectors: true,
+        ..Environment::default()
+    };
+    let words = [
+        0x04bf_5020u32, // RDVL X0, #1
+        0x2518_e3e0,    // PTRUE P0.B
+        0x04a2_0020,    // ADD Z0.S, Z1.S, Z2.S
+        0x04d0_0020,    // MUL Z0.D, P0/M, Z0.D, Z1.D
+    ];
+    let mut cpu = Cpu::new(Family::Aarch64);
+    cpu.set(Reg::z(1, 3), 9);
+    cpu.set(Reg::z(2, 3), 3);
+    cpu.set(Reg::z(1, 2), 8);
+
+    let mut code = Vec::new();
+    for (index, word) in words.into_iter().enumerate() {
+        let pc = CODE + index as u64 * 4;
+        code.push(translate(&environment, pc, &word.to_le_bytes()).unwrap());
+    }
+    let Pair {
+        mut exec,
+        mut machine,
+    } = pair(&code, &environment, &mut seeded(0));
+    let mut session = exec.start();
+    for (index, micro) in code.iter().enumerate() {
+        cpu.pc = micro.pc;
+        if index == 3 {
+            assert_eq!(cpu.reg(Reg::predicate(0)), 0xffff_ffff);
+            cpu.set(Reg::predicate(0), 1 << 24);
+        }
+        assert!(compare(micro, &mut session, &mut machine, &cpu).unwrap());
+        cpu = session.state();
+    }
+
+    assert_eq!(cpu.reg(Reg::x(0)), 32);
+    assert_eq!(cpu.reg(Reg::z(0, 3)), 108);
+    assert_eq!(cpu.reg(Reg::z(0, 2)), 8);
+}
+
+#[test]
+fn streaming_outer_product_respects_byte_predicates_and_tile_selection() {
+    let environment = Environment::default();
+    let words = [
+        0xd503_477fu32, // SMSTART
+        0xa083_2040,    // SMOPA ZA0.S, P0/M, P1/M, Z2.B, Z3.B
+        0xc008_0011,    // ZERO {ZA0.S}
+        0xd503_467f,    // SMSTOP
+    ];
+    let mut code = Vec::new();
+    for (index, word) in words.into_iter().enumerate() {
+        let pc = CODE + index as u64 * 4;
+        code.push(translate(&environment, pc, &word.to_le_bytes()).unwrap());
+    }
+    let Pair {
+        mut exec,
+        mut machine,
+    } = pair(&code, &environment, &mut seeded(0));
+    let mut session = exec.start();
+    let mut cpu = Cpu::new(Family::Aarch64);
+    cpu.pc = code[1].pc;
+    assert!(!compare(&code[1], &mut session, &mut machine, &cpu).unwrap());
+
+    cpu.pc = CODE;
+    cpu.set(Reg::v(2, 0), 123);
+    assert!(compare(&code[0], &mut session, &mut machine, &cpu).unwrap());
+    cpu = session.state();
+    assert_eq!(cpu.reg(Reg::v(2, 0)), 0);
+    assert_eq!(cpu.reg(Reg::SVCR), 3);
+    cpu.set(Reg::za(1, 0), 101);
+    cpu.set(Reg::v(2, 0), 0x0403_02ff);
+    cpu.set(Reg::v(3, 0), 0x0102_0304);
+    cpu.set(Reg::predicate(0), 15);
+    cpu.set(Reg::predicate(1), 7);
+    assert!(compare(&code[1], &mut session, &mut machine, &cpu).unwrap());
+    cpu = session.state();
+    assert_eq!(cpu.reg(Reg::za(0, 0)), 8);
+    assert!(compare(&code[2], &mut session, &mut machine, &cpu).unwrap());
+    cpu = session.state();
+    assert_eq!(cpu.reg(Reg::za(0, 0)), 0);
+    assert_eq!(cpu.reg(Reg::za(1, 0)), 101);
+    assert!(compare(&code[3], &mut session, &mut machine, &cpu).unwrap());
+    cpu = session.state();
+    assert_eq!(cpu.reg(Reg::SVCR), 0);
+    assert_eq!(cpu.reg(Reg::za(1, 0)), 0);
+}
+
+#[test]
+fn allocation_tags_are_independent_of_data_and_check_both_granules() {
+    let environment = Environment {
+        checked_tags: true,
+        ..Environment::default()
+    };
+    let words = [
+        0xd920_0820u32, // STG X0, [X1]
+        0xd960_0022,    // LDG X2, [X1]
+        0xf940_0003,    // LDR X3, [X0]
+        0xd9e0_0820,    // STZ2G X0, [X1]
+        0xf900_0004,    // STR X4, [X0]
+        0xa900_1003,    // STP X3, X4, [X0]
+        0xa940_1003,    // LDP X3, X4, [X0]
+    ];
+    let mut code = Vec::new();
+    for (index, word) in words.into_iter().enumerate() {
+        let pc = CODE + index as u64 * 4;
+        code.push(translate(&environment, pc, &word.to_le_bytes()).unwrap());
+    }
+
+    let Pair {
+        mut exec,
+        mut machine,
+    } = pair(&code, &environment, &mut seeded(0));
+    let mut session = exec.start();
+    let mut cpu = Cpu::new(Family::Aarch64);
+    let pointer = DATA | (7 << 56);
+    cpu.set(Reg::x(0), pointer);
+    cpu.set(Reg::x(1), DATA);
+    cpu.set(Reg::x(2), 123);
+    cpu.set(Reg::x(4), 456);
+    let original = machine.mem.load(DATA, 8).unwrap();
+    let mut run = |index: usize, state: &mut Cpu| {
+        state.pc = code[index].pc;
+        let completed = compare(&code[index], &mut session, &mut machine, state).unwrap();
+        if completed {
+            *state = session.state();
+        }
+
+        completed
+    };
+
+    assert!(run(0, &mut cpu));
+    assert!(run(1, &mut cpu));
+    assert_eq!(cpu.reg(Reg::x(2)), 123 | (7 << 56));
+    assert!(run(2, &mut cpu));
+    assert_eq!(cpu.reg(Reg::x(3)), original);
+    cpu.set(Reg::x(0), pointer + 12);
+    assert!(!run(2, &mut cpu));
+    assert!(!run(4, &mut cpu));
+    assert!(run(3, &mut cpu));
+    assert!(run(2, &mut cpu));
+    assert_eq!(cpu.reg(Reg::x(3)), 0);
+    assert!(run(4, &mut cpu));
+    assert!(run(5, &mut cpu));
+    assert!(run(6, &mut cpu));
+    assert_eq!(cpu.reg(Reg::x(4)), 456);
 }
 
 #[test]
