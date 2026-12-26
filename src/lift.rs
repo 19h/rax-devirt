@@ -14,7 +14,7 @@
 //! A translation reads every register first and writes each register and flag at
 //! most once, at the end. Loads and stores stay in program order.
 
-use crate::mem::X86Mode;
+use crate::mem::Isa;
 use crate::micro::{External, Fault, Flag, Flow, Malformed, Micro, Place, Reg, Tmp, Transfer, Uop};
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp, mask};
 use rax::smir::lift::x86_64::X86LiftMode;
@@ -24,7 +24,9 @@ use rax::smir::{
     MemWidth, OpKind, OpWidth, SignExtend, SmirLifter, SmirOp, SourceArch, SrcOperand, VReg,
     VecElementType, X86_64Lifter, X86Reg,
 };
+use std::fmt::Debug;
 
+mod aarch64;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -44,21 +46,36 @@ fn unsupported<T>(what: impl Into<String>) -> Result<T, LiftError> {
     Err(LiftError::Unsupported(what.into()))
 }
 
-/// Translate the instruction at `pc`. `code` holds the bytes from there on, up
-/// to 15 of them.
-pub fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
-    translate_in(X86Mode::Long, pc, code)
+/// The name of a SMIR operation without its operands.
+fn operation_name(kind: &impl Debug) -> String {
+    let text = format!("{kind:?}");
+    let end = text.find([' ', '(', '{']).unwrap_or(text.len());
+
+    text[..end].to_owned()
 }
 
-/// Translate in the same execution mode as the guest interpreter.
-pub fn translate_in(mode: X86Mode, pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
+/// Translate the x86-64 instruction at `pc`. `code` holds the bytes from there
+/// on, up to 15 of them.
+pub fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
+    translate_in(Isa::X86_64, pc, code)
+}
+
+/// Translate for the same processor as the guest interpreter.
+pub fn translate_in(isa: Isa, pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
     if code.is_empty() {
         return Err(LiftError::NoCode);
     }
 
+    match isa {
+        Isa::Aarch64 => aarch64::translate(pc, code),
+        Isa::I386 | Isa::X86_64 => translate_x86(isa, pc, code),
+    }
+}
+
+fn translate_x86(isa: Isa, pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
     let mut lifter = X86_64Lifter::new();
 
-    if mode == X86Mode::I386 {
+    if isa == Isa::I386 {
         lifter.set_mode(X86LiftMode::Mode32);
     }
 
@@ -72,15 +89,15 @@ pub fn translate_in(mode: X86Mode, pc: u64, code: &[u8]) -> Result<Micro, LiftEr
     }
     let mut bytes = [0; 15];
     bytes[..len].copy_from_slice(&code[..len]);
-    let head = Head::parse(&code[..len], mode);
+    let head = Head::parse(&code[..len], isa);
 
-    if mode == X86Mode::I386 && head.prefixes.contains(&0x67) {
+    if isa == Isa::I386 && head.prefixes.contains(&0x67) {
         return unsupported("16-bit addressing in i386 mode");
     }
 
     match *head.opcode {
         [] => return unsupported("prefixes without an opcode"),
-        [b, ..] if is_prefix(b) || (mode == X86Mode::Long && b >> 4 == 4) => {
+        [b, ..] if is_prefix(b) || (isa == Isa::X86_64 && b >> 4 == 4) => {
             return unsupported("a REX prefix that is not the last one");
         }
         // EVEX, VEX and XOP. They share operations with the instructions here
@@ -94,7 +111,7 @@ pub fn translate_in(mode: X86Mode, pc: u64, code: &[u8]) -> Result<Micro, LiftEr
     }
 
     let mut b = Build {
-        mode,
+        isa,
         pc,
         next: pc.wrapping_add(len as u64),
         ..Build::default()
@@ -155,11 +172,11 @@ enum Special {
 }
 
 impl Head<'_> {
-    fn parse(code: &[u8], mode: X86Mode) -> Head<'_> {
+    fn parse(code: &[u8], isa: Isa) -> Head<'_> {
         let n = code.iter().take_while(|&&b| is_prefix(b)).count();
         let operand16 = code[..n].contains(&0x66);
         let (rex, opcode) = match &code[n..] {
-            [rex @ 0x40..=0x4f, rest @ ..] if mode == X86Mode::Long => (*rex, rest),
+            [rex @ 0x40..=0x4f, rest @ ..] if isa == Isa::X86_64 => (*rex, rest),
             rest => (0, rest),
         };
         Head {
@@ -234,7 +251,7 @@ enum FlagNow {
 /// A translation under construction.
 #[derive(Default)]
 struct Build {
-    mode: X86Mode,
+    isa: Isa,
     pc: u64,
     next: u64,
     ops: Vec<Uop>,
@@ -249,15 +266,14 @@ struct Build {
 
 struct Lanes {
     value: [Option<Tmp>; Reg::COUNT],
-    /// One bit per register.
-    written: u64,
+    written: [bool; Reg::COUNT],
 }
 
 impl Default for Lanes {
     fn default() -> Lanes {
         Lanes {
             value: [None; Reg::COUNT],
-            written: 0,
+            written: [false; Reg::COUNT],
         }
     }
 }
@@ -448,6 +464,17 @@ impl Build {
         self.un(UnOp::Not, a)
     }
 
+    /// The bytes of `a` in the opposite order.
+    fn swap_bytes(&mut self, a: Tmp) -> Tmp {
+        let mut swapped = self.extract(a, 0, 8);
+        for at in (8..self.width(a)).step_by(8) {
+            let byte = self.extract(a, at, 8);
+            swapped = self.concat(swapped, byte);
+        }
+
+        swapped
+    }
+
     fn eq_const(&mut self, a: Tmp, value: u64) -> Tmp {
         let value = self.constant(self.width(a), value);
         self.bin(BinOp::Eq, a, value)
@@ -484,7 +511,7 @@ impl Build {
 
     fn set_lane(&mut self, reg: Reg, value: Tmp) {
         self.lanes.value[reg.0 as usize] = Some(value);
-        self.lanes.written |= 1 << reg.0;
+        self.lanes.written[reg.0 as usize] = true;
     }
 
     /// The 64-bit value a general register has after a write of `value`. A
@@ -700,10 +727,10 @@ impl Build {
         let mut image: Option<Tmp> = None;
         let mut at = 0;
         while at < 64 {
-            let field = match Flag::ALL.iter().find(|f| f.bit() == at) {
+            let field = match Flag::X86.iter().find(|f| f.bit() == at) {
                 Some(&flag) => self.flag(flag)?,
                 None => {
-                    let next = Flag::ALL.iter().map(|f| f.bit()).filter(|&b| b > at).min();
+                    let next = Flag::X86.iter().map(|f| f.bit()).filter(|&b| b > at).min();
                     self.extract(rest, at, next.unwrap_or(64) - at)
                 }
             };
@@ -1020,11 +1047,7 @@ impl Build {
                     return unsupported("a byte swap of less than 32 bits");
                 }
                 let a = self.read(*src, w)?;
-                let mut r = self.extract(a, 0, 8);
-                for at in (8..w).step_by(8) {
-                    let byte = self.extract(a, at, 8);
-                    r = self.concat(r, byte);
-                }
+                let r = self.swap_bytes(a);
                 self.write(*dst, r)?;
             }
 
@@ -1185,7 +1208,7 @@ impl Build {
                         }
                         let rsp = self.bin(BinOp::Add, rsp, eight);
                         self.set_lane(Reg::RSP, rsp);
-                        for flag in Flag::ALL {
+                        for flag in Flag::X86 {
                             let bit = self.extract(image, flag.bit(), 1);
                             self.set_flag(flag, FlagRule::Bit, bit);
                         }
@@ -1225,11 +1248,7 @@ impl Build {
                 self.external(*dst_edx, External::CpuidEdx)?;
             }
 
-            other => {
-                let text = format!("{other:?}");
-                let name = text.split([' ', '(', '{']).next().unwrap_or("");
-                return unsupported(format!("SMIR operation {name}"));
-            }
+            other => return unsupported(format!("SMIR operation {}", operation_name(other))),
         }
         Ok(())
     }
@@ -1885,9 +1904,9 @@ impl Build {
     }
 
     fn pointer_bytes(&self) -> u8 {
-        match self.mode {
-            X86Mode::I386 => 4,
-            X86Mode::Long => 8,
+        match self.isa {
+            Isa::I386 => 4,
+            Isa::X86_64 | Isa::Aarch64 => 8,
         }
     }
 
@@ -1983,22 +2002,19 @@ impl Build {
 
                 (indirect(target, Transfer::Return), false)
             }
-            other => {
-                let text = format!("{other:?}");
-                let name = text.split([' ', '(', '{']).next().unwrap_or("").to_string();
-                return unsupported(format!("control flow {name}"));
-            }
+            other => return unsupported(format!("control flow {}", operation_name(other))),
         })
     }
 
     /// Write the registers and flags, drop what nothing uses and number the
     /// temporaries without gaps.
     fn finish(mut self, bytes: [u8; 15], len: u8, flow: Flow, is_call: bool) -> Micro {
-        let mut written = self.lanes.written;
-        while written != 0 {
-            let reg = Reg(written.trailing_zeros() as u8);
-            written &= written - 1;
-            let src = self.lanes.value[reg.0 as usize].expect("a written register has a value");
+        for (n, written) in self.lanes.written.into_iter().enumerate() {
+            if !written {
+                continue;
+            }
+            let reg = Reg(n as u8);
+            let src = self.lanes.value[n].expect("a written register has a value");
             if !matches!(self.def(src), Uop::Get { reg: same, .. } if same == reg) {
                 self.ops.push(Uop::Set { reg, src });
             }

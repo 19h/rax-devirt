@@ -15,20 +15,28 @@
 //! A dispatcher is a function with an indirect call that goes to many
 //! different functions from the same place.
 //!
-//! Calls are followed by their return addresses on the stack. A call ends with
-//! the `ret` that goes where it came from and takes the address from where the
-//! call put it, or from higher up if the function moved it. A call whose
-//! address is off the stack when the next call is made does not come back,
-//! like that of `call $+5; pop`. If it was taken off and stored to the same
-//! place again before that, it is on the stack. So a function is not followed
-//! if it keeps its return address elsewhere while it calls others, or if it
-//! goes on with a stack at a higher address and makes calls there.
+//! On x86, calls are followed by their return addresses on the stack. A call
+//! ends with the `ret` that goes where it came from and takes the address from
+//! where the call put it, or from higher up if the function moved it. A call
+//! whose address is off the stack when the next call is made does not come
+//! back, like that of `call $+5; pop`. If it was taken off and stored to the
+//! same place again before that, it is on the stack. So a function is not
+//! followed if it keeps its return address elsewhere while it calls others, or
+//! if it goes on with a stack at a higher address and makes calls there.
+//!
+//! AArch64 has the return address in a register, so a call is known by that
+//! address and the stack pointer. It ends with the `ret` that goes where it
+//! came from, and if several calls came from there, the one with the same stack
+//! pointer ends. A call does not come back if the stack pointer is above its
+//! own when the next call is made, or if it only goes to the next instruction,
+//! as `bl .+4` does to get an address. A call that skips data to get an address
+//! stays open until its caller returns.
 //!
 //! Nothing here knows the instructions or the addresses of a particular engine.
 
 use crate::fixture::Fixture;
 use crate::machine::{Machine, Policy};
-use crate::micro::{Flow, Micro, Reg, Transfer};
+use crate::micro::{Family, Flow, Micro, Transfer};
 use crate::model::{ModelError, begin};
 use crate::segment::SegmentError;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -137,8 +145,10 @@ impl Report {
 /// A call that has not come back yet.
 struct Frame {
     entry: u64,
-    /// Where it returns to, and where the call put that address.
+    /// Where it returns to.
     back: u64,
+    /// The stack pointer at the first instruction. On x86 that is where the
+    /// call put the return address.
     slot: u64,
     /// Counts at the first instruction.
     step: u64,
@@ -147,14 +157,17 @@ struct Frame {
     calls: bool,
     /// Steps of the run when the return address went off the stack.
     gone: Option<u64>,
-    /// It was stored to its place again since then.
+    /// It is not gone any more once the stack is back at its place. On x86
+    /// that needs a store of the return address.
     again: bool,
 }
 
 struct Calls {
+    family: Family,
     /// First instruction of the run.
     start: u64,
-    /// Each return address is below that of the call before.
+    /// None has a place above that of the call before, and on x86 each is
+    /// below it.
     frames: Vec<Frame>,
     /// The lowest one that is still on the stack.
     lowest: u64,
@@ -180,9 +193,13 @@ impl Calls {
         } else if self.any_gone {
             self.put_back(m);
         }
-        if m.cpu.reg(Reg::RSP) > self.lowest {
+        if self.stack_pointer(m) > self.lowest {
             self.passed(m);
         }
+    }
+
+    fn stack_pointer(&self, m: &Machine) -> u64 {
+        m.cpu.reg(self.family.stack_pointer())
     }
 
     fn update(&mut self) {
@@ -196,12 +213,16 @@ impl Calls {
     /// what was left behind.
     #[cold]
     fn put_back(&mut self, m: &Machine) {
-        let rsp = m.cpu.reg(Reg::RSP);
+        let stack = self.stack_pointer(m);
+        let stores: &[_] = match self.family {
+            Family::X86 => &m.accesses,
+            Family::Aarch64 => &[],
+        };
         for f in self.frames.iter_mut().filter(|f| f.gone.is_some()) {
-            for a in m.accesses.iter().filter(|a| a.write && a.addr == f.slot) {
+            for a in stores.iter().filter(|a| a.write && a.addr == f.slot) {
                 f.again = a.size == 8 && a.value == f.back;
             }
-            if f.again && rsp <= f.slot {
+            if f.again && stack <= f.slot {
                 (f.gone, f.again) = (None, false);
             }
         }
@@ -211,9 +232,13 @@ impl Calls {
     /// The stack pointer has gone above some of the return addresses.
     #[cold]
     fn passed(&mut self, m: &Machine) {
-        let rsp = m.cpu.reg(Reg::RSP);
-        for f in self.frames.iter_mut().rev().take_while(|f| f.slot < rsp) {
-            f.gone.get_or_insert(m.step);
+        let stack = self.stack_pointer(m);
+        let is_in_register = self.family == Family::Aarch64;
+        for f in self.frames.iter_mut().rev().take_while(|f| f.slot < stack) {
+            if f.gone.is_none() {
+                f.gone = Some(m.step);
+                f.again = is_in_register;
+            }
         }
         self.update();
     }
@@ -252,18 +277,48 @@ impl Calls {
             site.2.insert(m.cpu.pc);
         }
         let counts = m.counts();
+        // On x86 the address of such a call is gone when it is popped.
+        let only_gets_address = self.family == Family::Aarch64 && m.cpu.pc == micro.next_pc();
         self.frames.push(Frame {
             entry: m.cpu.pc,
             back: micro.next_pc(),
-            slot: m.cpu.reg(Reg::RSP),
+            slot: self.stack_pointer(m),
             step: m.step,
             lookups: counts.lookups,
             merged: counts.merged,
             calls: false,
-            gone: None,
+            gone: only_gets_address.then_some(m.step),
             again: false,
         });
         self.update();
+    }
+
+    /// The call that ends with the return that was just executed.
+    fn ended(&self, m: &Machine) -> Option<usize> {
+        let from_here = |f: &Frame| f.back == m.cpu.pc;
+
+        match self.family {
+            Family::X86 => {
+                // Of the calls from one place, it is the one whose address was
+                // taken.
+                let slot = m.accesses[0].addr;
+                let first = self.frames.partition_point(|f| f.slot > slot);
+                let at = self.frames[first..].iter().position(from_here)?;
+
+                Some(first + at)
+            }
+            Family::Aarch64 => {
+                let stack = self.stack_pointer(m);
+                let has_stack = |f: &Frame| from_here(f) && f.slot == stack;
+                let frames = self.frames.iter();
+
+                // Code that saves registers for others leaves the stack lower.
+                frames
+                    .clone()
+                    .rposition(has_stack)
+                    .or_else(|| frames.clone().rposition(from_here))
+            }
+        }
     }
 
     /// A return to where a call came from ends that call, and those that it
@@ -271,14 +326,10 @@ impl Calls {
     /// else is a jump.
     #[cold]
     fn back(&mut self, m: &Machine) {
-        // Of the calls from one place, it is the one whose address was taken.
-        let slot = m.accesses[0].addr;
-        let first = self.frames.partition_point(|f| f.slot > slot);
-        let from_here = |f: &Frame| f.back == m.cpu.pc;
-        let Some(at) = self.frames[first..].iter().position(from_here) else {
+        let Some(at) = self.ended(m) else {
             return;
         };
-        let lost = self.frames.split_off(first + at + 1);
+        let lost = self.frames.split_off(at + 1);
         self.lose(lost, m);
         let frame = self.frames.pop().unwrap();
         self.update();
@@ -308,6 +359,7 @@ pub fn detect(fixture: &Fixture, options: &Options) -> Result<Report, ModelError
     let mut lockstep = begin(fixture, &fixture.values())?;
     lockstep.machine.policy = options.policy;
     let mut calls = Calls {
+        family: fixture.cpu.family,
         start: fixture.cpu.pc,
         frames: Vec::new(),
         lowest: u64::MAX,
@@ -349,6 +401,9 @@ pub fn detect(fixture: &Fixture, options: &Options) -> Result<Report, ModelError
         dispatchers,
     })
 }
+
+#[cfg(test)]
+mod aarch64_tests;
 
 #[cfg(test)]
 mod tests {

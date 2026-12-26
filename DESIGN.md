@@ -5,8 +5,9 @@ executes, decodes and lifts. z3 proves. Nothing here needs Python, iced-x86 or
 IDA at run time. Results and limits are in the [guide](../devirt.md#the-rust-crate),
 the sequence of work in the [log](../progress.md).
 
-Pinned: RAX commit `2fb910cee326b180f34e2a981c46cd85bb6a9bd9` in `../rax`, used
-in place and not modified. Crate `z3` `=0.25.0` with only the feature `vendored`,
+Pinned: RAX commit `1999684dc1b2b586182e299fc46a5f9a8d252c01` in `../rax4`, used
+in place and not modified, with the features `guest-x86_64`, `guest-arm` and
+`user-linux` and without the default ones. Crate `z3` `=0.25.0` with only the feature `vendored`,
 which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 
 ## Rules
@@ -28,14 +29,15 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `word` | Operations on words of 1 to 64 bits, as functions on numbers. Evaluation and constant folding use them. The z3 encoding is written a second time in `smt` and tested against them. |
 | `micro` | `Micro`, one instruction as a list of `Uop` and a `Flow`. Says everything that SMIR leaves to its reader: the push of CALL, the target of RET, partial registers, undefined results (`Undef`), faults (`Require`), values that must stay fixed (`Pin`), outside values (`External`). `Micro::check` enforces single assignment, widths and definition before use. |
 | `lift` | From SMIR to `Micro`. Refuses what RAX is known to get wrong, including mistakes that its lifter and interpreter share (`Head::shared_mistake`). |
+| [`lift::aarch64`](src/lift/aarch64.rs) | The same for AArch64. [Lanes](src/lift/aarch64/simd.rs) of SIMD registers are computed one by one, and instructions that RAX does not lift are [decoded here](src/lift/aarch64/direct.rs). |
 | `term` | `Graph`, a graph of terms in which equal terms are one node. Children have smaller ids than parents, so every pass over it is a loop. Keeps the bits of each term that are the same for all inputs. |
 | `rules` | Rewrite rules, applied when a term is built. Each has a name, and a test reads the names back from the source and demands proofs for every one of them. |
 | `smt` | Questions to z3 in QF_BV, one context for each. A model is evaluated with `Graph::eval` before it counts. |
 | `mem` | Pages with a number and possibly a term for every byte. |
-| `cpu`, `exec` | The registers as numbers. RAX's direct interpreter, one instruction at a time, with its memory accesses. |
+| `cpu`, `exec` | The registers as numbers. RAX's direct interpreters for [x86](src/exec/x86.rs) and [AArch64](src/exec/aarch64.rs), one instruction at a time, with their memory accesses. |
 | `machine` | Executes a `Micro` on numbers and terms at once and records what the path depends on. |
 | `lockstep` | Runs a machine beside RAX. After every instruction all registers, flags and accesses must be the same. |
-| `fixture` | A prepared machine state from a declaration and a hash-checked image. Fixed-address x86-64 ELF, i386 PE32, x86-64 PE32+ and headerless x86-64 regions share setup and validation. |
+| `fixture` | A prepared machine state from a declaration and a hash-checked image. Fixed-address ELF for x86-64 and AArch64, [PE](src/fixture/pe.rs) for i386, x86-64 and ARM64, arm64 [Mach-O](src/fixture/macho.rs) and headerless regions share setup and validation. |
 | [`replay`](src/replay.rs) | Checked replay of a prepared fixture with owned results and typed errors. |
 | [`cli`](src/cli/mod.rs) | Argument parsing, fixture lookup, reports and terminal or HTML output for the binary. |
 | `segment` | The effect of a stretch of a program from a state in which some places are variables. |
@@ -47,7 +49,7 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | `formula` | One run with all inputs as variables, table loads kept as lookups and short branches merged, and what it assumes. Tests the result against RAX on other inputs and asks z3 about each assumption. |
 | [`devirtualize`](src/devirtualize.rs) | Chooses a strategy, joins checked paths, lowers live values and checks the resulting program against fresh replays. The owned [program](src/devirtualize/program.rs) supplies evaluation, inspection and [standalone exports](src/devirtualize/source.rs). |
 | [`devirtualize::flow`](src/devirtualize/flow.rs) | Reconstructs and executes structured statements, builds a graph and links basic blocks to lines and branch counts. |
-| [`devirtualize::flow::guest`](src/devirtualize/flow/guest.rs) | Records the seed's x86 control flow during checked replay. |
+| [`devirtualize::flow::guest`](src/devirtualize/flow/guest.rs) | Records the seed's guest control flow during checked replay. |
 | `detect` | Finds the primitives and dispatchers of an engine from such a run, by how its calls behave. |
 | `show` | Terms as text. |
 | `capture` | Runs a whole Linux program in RAX up to an address and writes its memory and registers as a fixture. |
@@ -69,15 +71,50 @@ HTML separate at the [rendering boundary](src/cli/render.rs). Use JSON for
 the complete machine report. The CLI keeps its original output-place encoding.
 The Rust API exposes the actual bytes and the named integers separately.
 
-**Execution mode.** The [PE loader](src/fixture/pe.rs) accepts matching i386
-and PE32 headers or matching AMD64 and PE32+ headers. [Image](src/mem.rs)
-owns the mode, so clones and checked replays retain it. ELF and flat images
+**Instruction set.** The [PE loader](src/fixture/pe.rs) accepts matching i386
+and PE32 headers or matching AMD64 or ARM64 and PE32+ headers. [Image](src/mem.rs)
+owns the instruction set, so clones and checked replays retain it. An ELF file
+names its processor, a Mach-O file has to be for arm64, and flat images
 default to long mode. [Execution](src/exec.rs) uses RAX compatibility mode
 for i386, and [translation](src/lift.rs) selects the matching SMIR decoder.
 The same byte can be an increment in i386 and a REX prefix in long mode.
 The machine retains 64-bit lanes in both modes. In i386, memory-indirect
 near transfers read four bytes and calls push a four-byte return address.
-The [CLI tests](tests/workflow.rs) check both modes with synthetic images.
+The [CLI tests](tests/workflow.rs) check all of them with synthetic images.
+
+**Families.** i386 and x86-64 are one [family](src/micro.rs) with the same
+registers and flags, AArch64 is the other. Every register lane has one number in
+all of the crate, and those of AArch64 follow after those of x86. A `Cpu` knows
+its family. Only the lanes and flags of that family are compared, reported and
+taken from a manifest, which has `rflags` for x86 and `nzcv` for AArch64. The
+wrong one of the two is an error, as is a register of the other family. Reports
+name the family of AArch64 only, so those for x86 did not change.
+
+**AArch64.** The modelled processor is an ARMv8.2 core with the dot products. It
+has neither pointer authentication nor branch target identification, so their
+hints do nothing. [Execution](src/exec/aarch64.rs) drives RAX's core with a
+memory of its own around RAX's, which records every access. These points are
+settled in the [translation](src/lift/aarch64.rs):
+
+- N, Z, C and V are four flags of their own. C after a subtraction says that
+  there was *no* borrow, the opposite of CF, so it is not the same flag.
+- A write of a W register clears the upper half, and one of a B, H, S or D
+  register clears all of the SIMD register above it. Register 31 is zero or the
+  stack pointer, depending on the operand.
+- A division by zero gives zero and never faults.
+- BL and BLR write X30 and nothing else. RAX lifts RET as any other indirect
+  branch, so a return is recognised by its encoding.
+- A load or store whose address starts from SP needs a multiple of 16 in it
+  (`Fault::StackAlignment`). Atomic and ordered accesses have to be aligned to
+  their size (`Fault::Misaligned`), as before ARMv8.4. A branch to an address
+  that is no multiple of four is `Fault::PcAlignment`.
+- There is one thread. Barriers do nothing, an ordered access is a plain one,
+  and an atomic operation is a load and a store. CAS always stores: the old value
+  if the comparison fails.
+- RAX moves SIMD registers byte by byte, and those of a pair in turns. The
+  executor joins the bytes to accesses of up to eight in ascending order, which
+  is the form that translations have. A gap or a byte that appears twice is an
+  error. Accesses of general registers are compared as they are.
 
 **Machine.** Every number equals RAX's, or the run ends with an error. Nothing
 is promised for a run that is continued after a difference. Every term has that
@@ -161,8 +198,11 @@ on the stack. Being left there in memory is not enough. A call that does not com
 back counts for nothing except that the calls and the conditions that it made
 keep its function from being a primitive. A function that calls
 others while its return address is elsewhere, or that goes on with a stack at a
-higher address, is not followed. Nothing in the module names an address or an
-instruction of a particular engine.
+higher address, is not followed. AArch64 has the return address in a register. A
+call is known there by that address and by the stack pointer. A `ret` to the
+address ends it, and it does not come back if the stack pointer is above its own
+at the next call, or if it only goes to the next instruction. Nothing in the
+module names an address or an instruction of a particular engine.
 
 **Undefined values.** What the architecture leaves undefined becomes a fresh
 variable, made when it is first used, with RAX's choice as its value. A result
@@ -369,12 +409,20 @@ percent of the missing instructions.
 counts instructions and a fixed seed, so a capture can be repeated byte for byte
 with the same libraries. That does not hold for a program that asks for the time
 of day or for the processor time it has used, or that sets a timeout, because
-those are the host's. Debug register 0 of the emulated processor stops every
-thread of the program at the address, and the SIGTRAP that follows is taken back
+those are the host's. The first debug register of the emulated processor stops
+every thread of the program at the address, and the SIGTRAP that follows is taken back
 before the guest sees it. A thread has arrived when its last system call has
 returned, it has no signal to take, and the page can be executed. A guest that
 sleeps is waited for, a minute in all. Pages that it never touched are read from
 their file and not through the guest, and one that cannot be read is an error.
+
+RAX's AArch64 processor does not put its instructions on the clock, so the
+capture does that after each turn of a thread. The counter of such a guest
+stands still during a turn. A turn that cannot be counted, of a forked child or
+of a thread that ends or calls execve in it, is charged as the longest that a
+turn can be. The number of instructions is then an upper bound. A host without
+Linux has no libraries for a guest, so a program has to be linked statically
+there.
 
 The [capture API](src/capture.rs) hashes and starts the same owned ELF
 bytes whether they come from a file or from memory. The guest sees a
@@ -445,9 +493,23 @@ question must not depend on the machine.
   Within a structured representation, the assignment scheduler limits
   expansion to 2,048 groups per batch and 64 nested levels. A value
   selection can remain a `select` when this budget runs out.
-- Not translated: VEX, EVEX and XOP, x87, string instructions, CMPXCHG and other
-  atomic read-modify-write operations, SHLD and SHRD on 16 bits in memory with a
-  count that may exceed 16, near branches with 66h, MOVSXD without REX.W.
+- A Mach-O file is mapped at its preferred base without dyld, imports or slide.
+  Refused are arm64e, whose pointers are signed, variants of arm64 that are not
+  known, chained fixups, encrypted contents and object files. So are PE files
+  for ARM64EC and ARM64X, and big-endian ELF files.
+- Not translated on x86: VEX, EVEX and XOP, x87, string instructions, CMPXCHG and
+  other atomic read-modify-write operations, SHLD and SHRD on 16 bits in memory
+  with a count that may exceed 16, near branches with 66h, MOVSXD without REX.W.
+- Not translated on AArch64: floating-point arithmetic, comparison and
+  conversion, cryptography and polynomial products, operations that saturate and
+  set FPSR.QC, SVE and SME, LDXR and STXR and their pairs, CASP, tagged
+  addresses, pointer authentication outside the hint space (RETAA, BRAA, LDRAA),
+  the wait and event hints, all system registers other than NZCV, FPCR, FPSR and
+  TPIDR_EL0, and all cache and address maintenance. A load or store that changes
+  its base and also moves it has no defined outcome and is refused.
+- Code that an AArch64 region has written is executed as it was written. A
+  processor promises that only after DC CVAU, IC IVAU and ISB, and the first two
+  are refused. If a program unpacks itself, capture it behind the unpacking.
 - Misaligned accesses do not fault when AC is set. A run ends if POPF sets AC or
   TF, and a fixture cannot start with either.
 - CPUID answers from RAX's profile (signature `0x6F1`). RDTSC and CPUID give
@@ -463,15 +525,29 @@ question must not depend on the machine.
 
 ## Facts about RAX that the design depends on
 
+Paths are relative to `../rax4/crates`.
+
 - `X86_64Lifter::lift_insn` returns operations, length and control flow
-  (`rax/src/smir/lift/mod.rs`). A near CALL has no operation for the push. The
+  (`smir/src/lift/mod.rs`). A near CALL has no operation for the push. The
   target of RET is the result of its first operation
-  (`rax/src/smir/lift/x86_64/scalar/control_flow.rs`).
+  (`smir/src/lift/x86_64/scalar/control_flow.rs`).
 - `SmirInterpreter` is not used. It differs from the direct interpreter on BSF
   and BSR of 0, on the carry across INC and DEC, and on CALL and RET.
-- Accesses come from the direct interpreter's own records
-  (`rax/src/isa/x86_64/memory.rs`), which hold 8 bytes. A 16-byte move is two
+- Accesses of x86 come from the direct interpreter's own records
+  (`isa/x86_64/src/memory/mod.rs`), which hold 8 bytes. A 16-byte move is two
   records. The JIT is not compiled in.
+- RAX's user-mode thread for AArch64 (`user/cpu/src/aarch64.rs`) records no
+  accesses and takes its counter from the host's time. So the executor drives
+  the core below it (`isa/arm/src/aarch64/cpu`), and only captures use the
+  thread.
+- The AArch64 core does not check the alignment of an atomic or ordered access
+  that crosses a page. The executor's memory does.
+- `Aarch64Lifter::strict` still lifts words that the modelled processor does not
+  have or need not execute that way. `Arm::check_allocated` refuses them. The
+  interpreter agrees with the lifter on ADDG and SUBG, which both take for ADD
+  and SUB, and on stores that change their base and store it as well. Only the
+  comparison with a processor showed these. The others, such as unprivileged
+  loads and stores of pairs, were found with LLVM's disassembler for ARMv8.2.
 - Defects are listed in the findings [F42](../findings.md#f42) and
   [F43](../findings.md#f43).
 
@@ -491,6 +567,15 @@ The last one compares translations with the processor it runs on. It needs
 ptrace, takes 20 seconds, and depends on the processor. `NATIVE_SEED` and
 `NATIVE_SECONDS` change what it tries.
 
+macOS on Apple silicon works as well, with the compiler of Xcode. The x86
+comparison is then not available, but the one for AArch64 is. It runs in its own
+process, without ptrace, and takes a few seconds. `NATIVE_SEED` and
+`NATIVE_STATES` change what it tries:
+
+```sh
+env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --test native_aarch64 -- --ignored --nocapture
+```
+
 ## What the tests establish
 
 | Test | Statement |
@@ -500,16 +585,21 @@ ptrace, takes 20 seconds, and depends on the processor. `NATIVE_SEED` and
 | `lift::tests::every_translation_agrees_with_rax` | Every encoding that is accepted, from four opcode maps with 28 combinations of prefixes, in 24 states each. Undefined results are compared with a second table made from the manual |
 | `lift::tests::terms_predict_other_states` | Terms from one state predict RAX in another on the same path |
 | `lift::tests::planted_mistakes_are_found`, `lockstep::tests::a_replay_finds_planted_mistakes` | The two comparisons notice mistakes that are planted on purpose |
+| [`lift::aarch64::tests`](src/lift/aarch64/tests.rs) | The same three statements for AArch64. The sweep goes through all values of bits 31 to 10 of an instruction, with registers in the others at random, in three states each. More than a million words translate. Each instruction in the [list of families](src/lift/aarch64/families.txt) has to be among them, so support cannot shrink unnoticed |
 | `tests/native.rs` (ignored by default) | Translations against the processor |
+| [`tests/native_aarch64.rs`](tests/native_aarch64.rs) (ignored by default) | The words of that sweep against an AArch64 processor. Run on Apple silicon under macOS |
+| [`tests/aarch64.rs`](tests/aarch64.rs) | The [example program](fixtures/aarch64-quote.s) through every command, compared with the price and the digest computed in the test: capture and replay of the snapshot, formula, decisions, slices, detection, recovery with held-out orders, the exported Rust and JavaScript, and a program with a loop |
+| [`capture::aarch64_tests`](src/capture/aarch64_tests.rs), [`detect::aarch64_tests`](src/detect/aarch64_tests.rs) | Small AArch64 programs with signals, breakpoints of their own, threads, children and execve, and calls that return in unusual ways or not at all |
+| [`fixture::macho::tests`](src/fixture/macho/tests.rs) | Mach-O files that are thin, universal or wrong in one point |
 | `tests/replay.rs` | Recorded instruction counts and results of six fixtures, and planted faults |
 | [`tests/interface.rs`](tests/interface.rs) | Replay API, input validation, catalog failures, CLI streams, output formats, capture destination checks, short names and ordered overrides |
-| [`tests/workflow.rs`](tests/workflow.rs) | Piped synthetic ELF, PE and flat programs without a catalog, Linux startup from memory, ordered bit checks, observed changes, case failures, precise words, HTML escaping, rejected arguments and clean standalone output |
+| [`tests/workflow.rs`](tests/workflow.rs) | Piped synthetic ELF, PE, Mach-O and flat programs without a catalog, Linux startup from memory, ordered bit checks, observed changes, case failures, precise words, HTML escaping, rejected arguments and clean standalone output |
 | [`devirtualize::tests`](src/devirtualize/tests.rs) | Joined state and guards, early validation, address bounds and aliases, alternate loop discovery, tables, held-out checks and compilation of the exported Rust module |
 | [`devirtualize::flow::tests`](src/devirtualize/flow/tests.rs) | Indexed updates and rejected near-matches, guard scope, loop budgets, source lines, branch counts and detection of a wrong graph edge |
 | [`devirtualize::flow::guest::tests`](src/devirtualize/flow/guest.rs) | Late block splits, calls, returns, identical destinations, repeated versions and separation of seed and checks |
 | [`devirtualize::tests::export`](src/devirtualize/tests/export.rs) | Standalone evaluator checks on loops, lookup data, rejected inputs and boundary cases of each word operation. The [JavaScript tests](src/devirtualize/tests/javascript.mjs) compare trace links with the original Rust graph and revisit evicted frames. They need Node.js and are ignored by default |
 | `tests/recover.rs` | Fibonacci and factorial for every input, with altered specifications that must fail and counterexamples that are replayed in RAX |
-| `tests/pairs.rs` | Random pairs of instructions, where the second uses what the first one wrote |
+| [`tests/pairs.rs`](tests/pairs.rs) | 4,000 random programs for each family, in which instructions use what others wrote. The terms of one run give the end of every other run on the same path, and a run on another path violates a condition where it leaves |
 | `tests/checkout.rs` | The order program in three fixtures: 30 orders, 84 predicted fields of held-out orders, the same formulas and decisions in all builds, both sides of every decision, the credit rule with 39 probes, slices, and altered formulas that must fail |
 | `tests/checkout.rs`, `a_new_capture_is_the_same` (ignored by default) | A new capture of the packed program equals the stored one, and the program prints the quote that the replays give. Takes a minute |
 | `show::reader::what_is_printed_means_the_same` | Random terms are printed, read back by a separate parser, and have the same values as before |

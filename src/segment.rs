@@ -14,7 +14,7 @@ use crate::exec::ExecError;
 use crate::lockstep::{Failure, Lockstep};
 use crate::machine::{Machine, Why};
 use crate::mem::{Image, PAGE};
-use crate::micro::{Flag, Reg};
+use crate::micro::{Family, Flag, Reg};
 use crate::term::TermId;
 use crate::word::BinOp;
 use std::collections::{BTreeMap, BTreeSet};
@@ -52,9 +52,9 @@ impl Loc {
     }
 
     /// Every register and flag.
-    fn all_registers() -> impl Iterator<Item = Loc> {
-        let regs = (0..Reg::COUNT as u8).map(|n| Loc::Reg(Reg(n)));
-        regs.chain(Flag::ALL.map(Loc::Flag))
+    fn all_registers(family: Family) -> impl Iterator<Item = Loc> {
+        let regs = family.registers().map(Loc::Reg);
+        regs.chain(family.flags().iter().copied().map(Loc::Flag))
     }
 
     fn in_cpu(self, cpu: &Cpu) -> Option<u64> {
@@ -104,7 +104,7 @@ impl State {
     /// holds another number, apart from the instruction pointer. With `quick`,
     /// memory is only looked at if the registers do not differ.
     pub fn differences(&self, machine: &Machine, except: &BTreeSet<Loc>, quick: bool) -> Vec<Loc> {
-        let mut out: Vec<Loc> = Loc::all_registers()
+        let mut out: Vec<Loc> = Loc::all_registers(self.cpu.family)
             .filter(|l| l.in_cpu(&self.cpu) != l.in_cpu(&machine.cpu))
             .filter(|l| !except.contains(l))
             .collect();
@@ -238,7 +238,7 @@ fn symbolize(machine: &mut Machine, loc: Loc) {
 /// Every place that has a term.
 fn symbolic_places(machine: &mut Machine) -> BTreeMap<Loc, TermId> {
     let mut out = BTreeMap::new();
-    for loc in Loc::all_registers() {
+    for loc in Loc::all_registers(machine.cpu.family) {
         let term = match loc {
             Loc::Reg(r) => machine.reg_term(r),
             Loc::Flag(f) => machine.flag_term(f),

@@ -21,14 +21,88 @@
 //! [`TerOp::Ite`] like any other condition.
 
 use crate::word::{BinOp, FlagRule, TerOp, UnOp};
+use serde::Serialize;
+use std::ops::Range;
 
 /// A temporary of one instruction, numbered from 0.
 pub type Tmp = u16;
 
+/// Bytes of the longest instruction of any family.
+pub const LONGEST_INSTRUCTION: usize = 15;
+
+/// Instruction sets with the same registers and flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    /// i386 and x86-64.
+    #[default]
+    X86,
+    Aarch64,
+}
+
+impl Family {
+    /// The name in texts for people.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Family::X86 => "x86",
+            Family::Aarch64 => "AArch64",
+        }
+    }
+
+    /// Bytes of the longest instruction.
+    pub const fn longest_instruction(self) -> usize {
+        match self {
+            Family::X86 => LONGEST_INSTRUCTION,
+            Family::Aarch64 => 4,
+        }
+    }
+
+    /// End of the addresses that a program can have.
+    pub const fn address_end(self) -> u64 {
+        match self {
+            Family::X86 => 1 << 47,
+            Family::Aarch64 => 1 << 48,
+        }
+    }
+
+    /// The register that points to the stack.
+    pub const fn stack_pointer(self) -> Reg {
+        match self {
+            Family::X86 => Reg::RSP,
+            Family::Aarch64 => Reg::SP,
+        }
+    }
+
+    /// The flags that are tracked one by one.
+    pub const fn flags(self) -> &'static [Flag] {
+        match self {
+            Family::X86 => &Flag::X86,
+            Family::Aarch64 => &Flag::AARCH64,
+        }
+    }
+
+    /// The numbers of the registers.
+    pub const fn lanes(self) -> Range<usize> {
+        let first_of_aarch64 = Reg::x(0).0 as usize;
+
+        match self {
+            Family::X86 => 0..first_of_aarch64,
+            Family::Aarch64 => first_of_aarch64..Reg::COUNT,
+        }
+    }
+
+    /// Every lane of the architectural state.
+    pub fn registers(self) -> impl Iterator<Item = Reg> + Clone {
+        self.lanes().map(|n| Reg(n as u8))
+    }
+}
+
 /// A 64-bit lane of architectural state.
 ///
-/// General registers are 0 to 15 in encoding order. XMM register `n` occupies
-/// two lanes, low then high.
+/// Of x86, general registers are 0 to 15 in encoding order, and XMM register
+/// `n` occupies two lanes, low then high. The registers of AArch64 follow
+/// after those of x86: X0 to X30, the stack pointer, and two lanes for each
+/// SIMD register. A state has only the lanes of its [`Family`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Reg(pub u8);
 
@@ -43,13 +117,29 @@ impl Reg {
     pub const RDI: Reg = Reg(7);
     pub const FS_BASE: Reg = Reg(48);
     pub const GS_BASE: Reg = Reg(49);
-    /// RFLAGS with the seven bits of [`Flag`] cleared.
+    /// RFLAGS with the seven bits of [`Flag::X86`] cleared.
     pub const SYSTEM_FLAGS: Reg = Reg(50);
-    pub const COUNT: usize = 51;
+    pub const SP: Reg = Reg(82);
+    pub const TPIDR_EL0: Reg = Reg(147);
+    pub const FPCR: Reg = Reg(148);
+    pub const FPSR: Reg = Reg(149);
+    pub const COUNT: usize = 150;
 
     pub const fn gpr(n: u8) -> Reg {
         assert!(n < 16);
         Reg(n)
+    }
+
+    /// One of the general registers X0 to X30.
+    pub const fn x(n: u8) -> Reg {
+        assert!(n < 31);
+        Reg(51 + n)
+    }
+
+    /// Lane 0 or 1 of a SIMD register of AArch64.
+    pub const fn v(n: u8, lane: u8) -> Reg {
+        assert!(n < 32 && lane < 2);
+        Reg(83 + 2 * n + lane)
     }
 
     /// Lane 0 or 1 of an XMM register.
@@ -58,8 +148,17 @@ impl Reg {
         Reg(16 + 2 * n + lane)
     }
 
+    /// True for a general register of x86.
     pub const fn is_gpr(self) -> bool {
         self.0 < 16
+    }
+
+    pub const fn family(self) -> Family {
+        if self.0 < Reg::x(0).0 {
+            Family::X86
+        } else {
+            Family::Aarch64
+        }
     }
 
     pub fn from_name(name: &str) -> Option<Reg> {
@@ -82,6 +181,12 @@ impl std::fmt::Display for Reg {
             48 => f.write_str("fs_base"),
             49 => f.write_str("gs_base"),
             50 => f.write_str("system_flags"),
+            n @ 51..=81 => write!(f, "x{}", n - 51),
+            82 => f.write_str("sp"),
+            n @ 83..=146 => write!(f, "v{}.{}", (n - 83) / 2, (n - 83) % 2),
+            147 => f.write_str("tpidr_el0"),
+            148 => f.write_str("fpcr"),
+            149 => f.write_str("fpsr"),
             n => write!(f, "reg{n}"),
         }
     }
@@ -93,7 +198,7 @@ impl std::fmt::Debug for Reg {
     }
 }
 
-/// A flag that is tracked on its own.
+/// A flag that is tracked on its own. The last four are those of AArch64.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Flag {
@@ -104,10 +209,30 @@ pub enum Flag {
     Sf,
     Df,
     Of,
+    N,
+    Z,
+    /// Set by a subtraction that does not borrow, unlike `Cf`.
+    C,
+    V,
 }
 
 impl Flag {
-    pub const ALL: [Flag; 7] = [
+    /// The flags of every family.
+    pub const ALL: [Flag; 11] = [
+        Flag::Cf,
+        Flag::Pf,
+        Flag::Af,
+        Flag::Zf,
+        Flag::Sf,
+        Flag::Df,
+        Flag::Of,
+        Flag::N,
+        Flag::Z,
+        Flag::C,
+        Flag::V,
+    ];
+
+    pub const X86: [Flag; 7] = [
         Flag::Cf,
         Flag::Pf,
         Flag::Af,
@@ -117,7 +242,9 @@ impl Flag {
         Flag::Of,
     ];
 
-    /// Position in RFLAGS.
+    pub const AARCH64: [Flag; 4] = [Flag::N, Flag::Z, Flag::C, Flag::V];
+
+    /// Position in RFLAGS, or in PSTATE for a flag of AArch64.
     pub const fn bit(self) -> u8 {
         match self {
             Flag::Cf => 0,
@@ -127,11 +254,18 @@ impl Flag {
             Flag::Sf => 7,
             Flag::Df => 10,
             Flag::Of => 11,
+            Flag::N => 31,
+            Flag::Z => 30,
+            Flag::C => 29,
+            Flag::V => 28,
         }
     }
 
     /// The seven tracked bits of RFLAGS.
     pub const RFLAGS_MASK: u64 = 0xcd5;
+
+    /// The condition flags of PSTATE.
+    pub const NZCV_MASK: u64 = 0xf000_0000;
 }
 
 /// A value the instruction takes from outside the modelled state.
@@ -187,6 +321,12 @@ pub enum Fault {
     /// POPF sets TF. That is no fault either, but the program is interrupted
     /// after the instruction that follows.
     SingleStep,
+    /// An AArch64 load or store starts from a stack pointer that 16 does not
+    /// divide.
+    StackAlignment,
+    /// A branch of AArch64 to an address that 4 does not divide. RAX fails one
+    /// instruction later.
+    PcAlignment,
 }
 
 /// One operation. Widths are in bits, memory sizes in bytes.
@@ -349,13 +489,13 @@ pub enum Transfer {
 pub struct Micro {
     pub pc: u64,
     /// Instruction bytes; only the first `len` are part of the instruction.
-    pub bytes: [u8; 15],
+    pub bytes: [u8; LONGEST_INSTRUCTION],
     pub len: u8,
     pub ops: Box<[Uop]>,
     pub flow: Flow,
     /// Number of temporaries used.
     pub tmps: u16,
-    /// True for CALL, direct or indirect.
+    /// True for a call, direct or indirect.
     pub is_call: bool,
 }
 
@@ -683,11 +823,35 @@ mod tests {
 
     #[test]
     fn flag_bits_and_register_names_agree_with_rflags() {
-        let mask = Flag::ALL.iter().fold(0u64, |m, f| m | 1 << f.bit());
-        assert_eq!(mask, Flag::RFLAGS_MASK);
+        let mask = |flags: &[Flag]| flags.iter().fold(0u64, |m, f| m | 1 << f.bit());
+        assert_eq!(mask(&Flag::X86), Flag::RFLAGS_MASK);
+        assert_eq!(mask(&Flag::AARCH64), Flag::NZCV_MASK);
         for n in 0..Reg::COUNT as u8 {
             assert_eq!(Reg::from_name(&Reg(n).to_string()), Some(Reg(n)));
         }
         assert_eq!(Reg::xmm(15, 1), Reg(47));
+    }
+
+    #[test]
+    fn every_register_and_flag_belongs_to_one_family() {
+        let families = [Family::X86, Family::Aarch64];
+        let registers: Vec<Reg> = families.iter().flat_map(|f| f.registers()).collect();
+        let all_registers: Vec<Reg> = (0..Reg::COUNT as u8).map(Reg).collect();
+        let flags: Vec<Flag> = families.iter().flat_map(|f| f.flags()).copied().collect();
+
+        assert_eq!(registers, all_registers);
+        assert_eq!(flags, Flag::ALL);
+        for family in families {
+            assert!(family.registers().all(|reg| reg.family() == family));
+            assert_eq!(family.stack_pointer().family(), family);
+        }
+        for (n, flag) in (0..).zip(Flag::ALL) {
+            assert_eq!(flag as u8, n, "{flag:?} is where it is counted");
+        }
+
+        assert_eq!(Reg::x(30).0 + 1, Reg::SP.0);
+        assert_eq!(Reg::v(0, 0).0, Reg::SP.0 + 1);
+        assert_eq!(Reg::v(31, 1).0 + 1, Reg::TPIDR_EL0.0);
+        assert_eq!(Reg::v(31, 1).to_string(), "v31.1");
     }
 }

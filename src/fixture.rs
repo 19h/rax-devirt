@@ -7,16 +7,20 @@
 //!
 //! Paths in a manifest are relative to it.
 
+mod macho;
 mod pe;
 
+pub use macho::load_macho;
 pub use pe::load_pe;
 
 use crate::cpu::Cpu;
 use crate::machine::{InputError, Machine};
-use crate::mem::{Denied, Image, PAGE, Prot, X86Mode};
-use crate::micro::{Flag, Reg};
+use crate::mem::{Denied, Image, Isa, PAGE, Prot};
+use crate::micro::{Family, Flag, Reg};
 use crate::term::TermId;
 use crate::word;
+use goblin::elf::header::{EM_AARCH64, EM_X86_64};
+use goblin::pe::header::{COFF_MACHINE_ARM64, COFF_MACHINE_X86, COFF_MACHINE_X86_64};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,8 +52,11 @@ pub struct Manifest {
     pub start: u64,
     /// The run ends when it is about to execute this address.
     pub stop: u64,
-    /// Initial RFLAGS.
-    pub rflags: u64,
+    /// Initial RFLAGS. An x86 region needs them.
+    pub rflags: Option<u64>,
+    /// Initial N, Z, C and V at their positions in PSTATE, which are bits 31 to
+    /// 28. An AArch64 region needs them.
+    pub nzcv: Option<u64>,
     /// Initial registers by name. Every other register is 0.
     #[serde(default)]
     pub registers: BTreeMap<String, u64>,
@@ -143,6 +150,13 @@ pub struct Word {
 /// which is modelled. RF is never set between two instructions.
 const POSSIBLE_FLAGS: u64 = Flag::RFLAGS_MASK | 1 << 1 | 1 << 9 | 3 << 12 | 1 << 14 | 1 << 21;
 
+/// The bits of FPCR that RAX and the translations keep. Those that make
+/// floating-point exceptions trap are not among them.
+const FPCR_BITS: u64 = 0x07c8_0007;
+
+/// The bits of FPSR that RAX and the translations keep.
+const FPSR_BITS: u64 = 0xf800_009f;
+
 /// A fixture that is ready to run.
 #[derive(Clone)]
 pub struct Fixture {
@@ -223,8 +237,24 @@ impl Manifest {
     /// Read the declaration alone, without opening the program image.
     pub fn read(path: &Path) -> Result<Self, FixtureError> {
         let text = String::from_utf8(read(path)?).map_err(|_| invalid(path, "not UTF-8"))?;
+        let manifest: Self =
+            toml::from_str(&text).map_err(|error| invalid(path, error.to_string()))?;
 
-        toml::from_str(&text).map_err(|error| invalid(path, error.to_string()))
+        if manifest.family().is_none() {
+            return Err(invalid(path, "expected either rflags or nzcv"));
+        }
+
+        Ok(manifest)
+    }
+
+    /// The processor that the flags are for. `None` if there are none, or
+    /// those of two processors.
+    pub fn family(&self) -> Option<Family> {
+        match (self.rflags, self.nzcv) {
+            (Some(_), None) => Some(Family::X86),
+            (None, Some(_)) => Some(Family::Aarch64),
+            _ => None,
+        }
     }
 
     /// Validate names, widths, fields and overlaps before a startup capture.
@@ -235,10 +265,57 @@ impl Manifest {
 
     fn check_places(&self, image: Option<&Image>) -> Result<(), String> {
         for place in self.input.iter().chain(&self.output) {
-            place.check(image)?;
+            place.check(self.family(), image)?;
         }
 
         check_together(self)
+    }
+
+    /// The state at the first instruction, before the registers are set.
+    fn initial_state(&self, isa: Isa) -> Result<Cpu, String> {
+        let family = isa.family();
+        let mut cpu = Cpu {
+            pc: self.start,
+            ..Cpu::new(family)
+        };
+
+        let (name, value, possible) = match (family, self.rflags, self.nzcv) {
+            (Family::X86, Some(rflags), None) => ("rflags", rflags, POSSIBLE_FLAGS),
+            (Family::Aarch64, None, Some(nzcv)) => ("nzcv", nzcv, Flag::NZCV_MASK),
+            (Family::X86, ..) => return Err("an x86 region needs rflags and no nzcv".into()),
+            (Family::Aarch64, ..) => {
+                return Err("an AArch64 region needs nzcv and no rflags".into());
+            }
+        };
+        let bad = value & !possible;
+
+        if bad != 0 {
+            return Err(format!(
+                "{name} has bits that a replay does not allow: {bad:#x}"
+            ));
+        }
+
+        match family {
+            Family::X86 => cpu.set_rflags(value),
+            Family::Aarch64 => cpu.set_nzcv(value),
+        }
+
+        Ok(cpu)
+    }
+
+    /// Whether a run can start and stop where the manifest says.
+    fn check_boundaries(&self, isa: Isa) -> Result<(), String> {
+        let last = self.start.max(self.stop);
+
+        if isa == Isa::I386 && last > u32::MAX.into() {
+            return Err("region boundaries exceed i386 address space".into());
+        }
+
+        if isa == Isa::Aarch64 && !(self.start | self.stop).is_multiple_of(4) {
+            return Err("region boundaries are not multiples of 4".into());
+        }
+
+        Ok(())
     }
 }
 
@@ -257,12 +334,15 @@ impl Fixture {
         Self::from_bytes(manifest, path, &elf)
     }
 
-    /// Prepare a region from x86-64 ELF, PE32+ or i386 PE32 bytes. This includes Linux
-    /// captures held in memory. Hash and setup validation are the same as
+    /// Prepare a region from the bytes of an ELF file, a PE file or a Mach-O
+    /// file, see [`load_elf`], [`load_pe`] and [`load_macho`]. This includes
+    /// Linux captures held in memory. Hash and setup validation are the same as
     /// for a file-backed fixture. The path is used in diagnostics.
     pub fn from_bytes(manifest: Manifest, path: &Path, bytes: &[u8]) -> Result<Self, FixtureError> {
         let loader = if bytes.starts_with(b"MZ") {
             load_pe
+        } else if macho::is_macho(bytes) {
+            load_macho
         } else {
             load_elf
         };
@@ -270,7 +350,7 @@ impl Fixture {
         Self::prepare(manifest, path, bytes, loader)
     }
 
-    /// Place a raw, headerless code image at a caller-supplied address.
+    /// Place raw, headerless x86-64 code at a caller-supplied address.
     /// Extra mappings and initial data come from the same manifest as usual.
     pub fn from_flat(
         manifest: Manifest,
@@ -278,8 +358,19 @@ impl Fixture {
         bytes: &[u8],
         base: u64,
     ) -> Result<Self, FixtureError> {
+        Self::from_flat_in(Isa::X86_64, manifest, path, bytes, base)
+    }
+
+    /// Like [`Self::from_flat`] with code of the given instruction set.
+    pub fn from_flat_in(
+        isa: Isa,
+        manifest: Manifest,
+        path: &Path,
+        bytes: &[u8],
+        base: u64,
+    ) -> Result<Self, FixtureError> {
         Self::prepare(manifest, path, bytes, |code| {
-            let mut image = Image::new();
+            let mut image = Image::for_isa(isa);
             image.try_map_zero(base, code.len() as u64, Prot::CODE)?;
             image.write(base, code).expect("mapped above");
 
@@ -304,9 +395,10 @@ impl Fixture {
 
         let mut image = load(bytes).map_err(|what| invalid(&image_path, what))?;
 
-        if image.mode() == X86Mode::I386 && manifest.start.max(manifest.stop) > u32::MAX.into() {
-            return Err(invalid(path, "region boundaries exceed i386 address space"));
-        }
+        let isa = image.isa();
+        manifest
+            .check_boundaries(isa)
+            .map_err(|what| invalid(path, what))?;
 
         for region in &manifest.map {
             image
@@ -322,29 +414,17 @@ impl Fixture {
                 .map_err(|a| invalid(path, format!("patch of unmapped address {a:#x}")))?;
         }
 
-        let mut cpu = Cpu {
-            pc: manifest.start,
-            ..Cpu::default()
-        };
-        let bad = manifest.rflags & !POSSIBLE_FLAGS;
-
-        if bad != 0 {
-            let what = format!("rflags has bits that a replay does not allow: {bad:#x}");
-
-            return Err(invalid(path, what));
-        }
-
-        cpu.set_rflags(manifest.rflags);
+        let mut cpu = manifest
+            .initial_state(isa)
+            .map_err(|what| invalid(path, what))?;
 
         for (name, &value) in &manifest.registers {
             let register = register(name).map_err(|error| invalid(path, error))?;
+            let bytes = (64 - value.leading_zeros()).div_ceil(8);
 
-            if image.mode() == X86Mode::I386 {
-                let bytes = (64 - value.leading_zeros()).div_ceil(8);
-
-                check_i386_register(register, u64::from(bytes))
-                    .map_err(|error| invalid(path, error))?;
-            }
+            check_register(isa, register, u64::from(bytes))
+                .and_then(|()| check_control_bits(register, value))
+                .map_err(|error| invalid(path, error))?;
 
             cpu.set(register, value);
         }
@@ -567,7 +647,9 @@ impl Word {
 }
 
 impl Place {
-    fn check(&self, image: Option<&Image>) -> Result<(), String> {
+    /// `family` is what the manifest says about the processor. An image says
+    /// it as well, and which memory there is.
+    fn check(&self, family: Option<Family>, image: Option<&Image>) -> Result<(), String> {
         let name = &self.name;
 
         match (self.mem, self.reg.len()) {
@@ -579,8 +661,12 @@ impl Place {
         for reg in &self.reg {
             let register = register(reg)?;
 
-            if image.is_some_and(|image| image.mode() == X86Mode::I386) {
-                check_i386_register(register, self.size)?;
+            if let Some(image) = image {
+                check_register(image.isa(), register, self.size)?;
+            }
+
+            if matches!(register, Reg::FPCR | Reg::FPSR) {
+                return Err(format!("{name:?} is in {register}, a control register"));
             }
         }
 
@@ -595,7 +681,10 @@ impl Place {
                     return Err(format!("{name:?} covers unmapped address {a:#x}"));
                 }
             } else {
-                Image::page_count(at, self.size)?;
+                // If nothing is known, the larger address space is allowed. The
+                // image decides later.
+                let family = family.unwrap_or(Family::Aarch64);
+                Image::page_count(family, at, self.size)?;
             }
         }
 
@@ -730,6 +819,36 @@ impl Place {
     }
 }
 
+/// Whether a processor has a register and `bytes` fit into it.
+fn check_register(isa: Isa, reg: Reg, bytes: u64) -> Result<(), String> {
+    if reg.family() != isa.family() {
+        return Err(format!("{reg} is not a register of {}", isa.name()));
+    }
+
+    match isa {
+        Isa::I386 => check_i386_register(reg, bytes),
+        Isa::X86_64 | Isa::Aarch64 => Ok(()),
+    }
+}
+
+/// The control registers have no other bits, so a program could not see them.
+fn check_control_bits(reg: Reg, value: u64) -> Result<(), String> {
+    let possible = match reg {
+        Reg::FPCR => FPCR_BITS,
+        Reg::FPSR => FPSR_BITS,
+        _ => return Ok(()),
+    };
+    let bad = value & !possible;
+
+    if bad != 0 {
+        return Err(format!(
+            "{reg} has bits that a replay does not allow: {bad:#x}"
+        ));
+    }
+
+    Ok(())
+}
+
 fn check_i386_register(reg: Reg, bytes: u64) -> Result<(), String> {
     let extended_gpr = reg.is_gpr() && reg.0 > Reg::RDI.0;
     let extended_vector = (Reg::xmm(8, 0).0..=Reg::xmm(15, 1).0).contains(&reg.0);
@@ -751,16 +870,53 @@ fn register(name: &str) -> Result<Reg, String> {
         .ok_or(format!("no register {name:?}"))
 }
 
+/// The processor that the header of an image names. `None` if it is no ELF, PE
+/// or Mach-O file, or one for another processor. This looks at nothing else in
+/// the file. Whether it can be loaded is for the loaders to say.
+pub fn processor(bytes: &[u8]) -> Option<Family> {
+    if macho::is_macho(bytes) {
+        return Some(Family::Aarch64);
+    }
+
+    let half = |at: usize| {
+        let bytes = bytes.get(at..)?.first_chunk()?;
+
+        Some(u16::from_le_bytes(*bytes))
+    };
+
+    if bytes.starts_with(b"\x7fELF") {
+        return match half(18)? {
+            EM_X86_64 => Some(Family::X86),
+            EM_AARCH64 => Some(Family::Aarch64),
+            _ => None,
+        };
+    }
+
+    if bytes.starts_with(b"MZ") {
+        let header = usize::from(half(0x3e)?) << 16 | usize::from(half(0x3c)?);
+
+        return match half(header + 4)? {
+            COFF_MACHINE_X86 | COFF_MACHINE_X86_64 => Some(Family::X86),
+            COFF_MACHINE_ARM64 => Some(Family::Aarch64),
+            _ => None,
+        };
+    }
+
+    None
+}
+
 /// Map the loadable segments of an ELF file at their addresses.
 ///
 /// The parts of a page that no segment covers read as 0. The dynamic section,
 /// if there is one, has no effect.
 pub fn load_elf(bytes: &[u8]) -> Result<Image, String> {
     let elf = goblin::elf::Elf::parse(bytes).map_err(|e| e.to_string())?;
-    if elf.header.e_machine != goblin::elf::header::EM_X86_64 || !elf.is_64 {
-        return Err("not an x86-64 ELF file".into());
-    }
-    let mut image = Image::new();
+    let isa = match elf.header.e_machine {
+        EM_X86_64 if elf.is_64 => Isa::X86_64,
+        EM_AARCH64 if elf.is_64 && elf.little_endian => Isa::Aarch64,
+        _ => return Err("not an x86-64 or little-endian AArch64 ELF file".into()),
+    };
+    let mut image = Image::for_isa(isa);
     for ph in &elf.program_headers {
         if ph.p_type != goblin::elf::program_header::PT_LOAD || ph.p_memsz == 0 {
             continue;
@@ -802,7 +958,7 @@ pub fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.is_ascii() || text.len() % 2 != 0 {
+    if !text.is_ascii() || !text.len().is_multiple_of(2) {
         return None;
     }
     let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
@@ -857,9 +1013,28 @@ mod tests {
         ] {
             assert!(load_elf(&bad).is_err());
         }
+        // RISC-V.
         let mut other_machine = elf(0x40_0000, 120, 4, 4, 5);
-        other_machine[18] = 0xb7;
+        other_machine[18] = 0xf3;
         assert!(load_elf(&other_machine).is_err());
+        assert_eq!(processor(&other_machine), None);
+    }
+
+    #[test]
+    fn the_header_names_the_instruction_set() {
+        let mut file = elf(0x40_0000, 120, 4, 4, 5);
+
+        assert_eq!(load_elf(&file).unwrap().isa(), Isa::X86_64);
+        assert_eq!(processor(&file), Some(Family::X86));
+
+        file[18] = EM_AARCH64 as u8;
+
+        assert_eq!(load_elf(&file).unwrap().isa(), Isa::Aarch64);
+        assert_eq!(processor(&file), Some(Family::Aarch64));
+
+        // Big-endian.
+        file[5] = 2;
+        assert!(load_elf(&file).is_err());
     }
 
     #[test]
@@ -913,7 +1088,7 @@ mod tests {
             place(&["rax", "r9"], None, 8),
             place(&[], Some(0x100_0000), 0x1000),
         ] {
-            good.check(Some(&image)).unwrap();
+            good.check(None, Some(&image)).unwrap();
         }
         for bad in [
             place(&[], None, 8),
@@ -925,7 +1100,7 @@ mod tests {
             place(&[], Some(0x100_0000), 0),
             place(&[], Some(u64::MAX), 2),
         ] {
-            assert!(bad.check(Some(&image)).is_err(), "{bad:?}");
+            assert!(bad.check(None, Some(&image)).is_err(), "{bad:?}");
         }
     }
 
@@ -939,7 +1114,7 @@ mod tests {
         let row = "[[field]]\nname = \"x\"\nat = 8\ntimes = 2\nevery = 16\nmin = 1\nmax = 9\n";
         let one = "[[field]]\nname = \"n\"\nat = 0\n";
         let good = place(&format!("{row}{one}"));
-        good.check(Some(&image)).unwrap();
+        good.check(None, Some(&image)).unwrap();
         let words = good.words();
         let names: Vec<&str> = words.iter().map(|w| &*w.name).collect();
         assert_eq!(names, ["n", "x[0]", "p[16]", "x[1]", "p[32]", "p[40]"]);
@@ -955,12 +1130,12 @@ mod tests {
             "[[field]]\nname = \"x\"\nat = 0\nmin = 2\nmax = 1",
             "[[field]]\nname = \"x\"\nat = 0\n[[field]]\nname = \"y\"\nat = 0",
         ] {
-            assert!(place(bad).check(Some(&image)).is_err(), "{bad}");
+            assert!(place(bad).check(None, Some(&image)).is_err(), "{bad}");
         }
         let mut register = place(one);
         (register.mem, register.size) = (None, 8);
         register.reg = vec!["rax".into()];
-        assert!(register.check(Some(&image)).is_err());
+        assert!(register.check(None, Some(&image)).is_err());
     }
 
     #[test]
@@ -1000,10 +1175,96 @@ mod tests {
         again(&mut beside, 1, 4);
         Fixture::new(beside, &path).unwrap();
         refused(|m| m.output[1].reg.push("rbx".into()), "two registers");
-        refused(|m| m.rflags = 1 << 18 | 2, "0x40000");
-        refused(|m| m.rflags = 1 << 16 | 1 << 8 | 0x202, "0x10100");
+        refused(|m| m.rflags = Some(1 << 18 | 2), "0x40000");
+        refused(|m| m.rflags = Some(1 << 16 | 1 << 8 | 0x202), "0x10100");
+        refused(|m| m.rflags = None, "needs rflags");
+        refused(|m| m.nzcv = Some(0), "no nzcv");
         let unknown = toml::from_str::<Manifest>("name = \"x\"\nspeed = 1");
         assert!(unknown.is_err());
+    }
+
+    /// A region of four bytes in an image for this processor, with the rest of
+    /// the manifest as text.
+    fn region_for(machine: u16, [start, stop]: [u64; 2], rest: &str) -> Result<Fixture, String> {
+        let mut file = elf(0x40_0000, 120, 4, 4, 5);
+        file[18] = machine as u8;
+        let hash = hex(&Sha256::digest(&file));
+        let text = format!(
+            "name = \"p\"\nabout = \"\"\nelf = \"p\"\nsha256 = \"{hash}\"\n\
+             start = {start}\nstop = {stop}\n{rest}"
+        );
+        let manifest: Manifest = toml::from_str(&text).unwrap();
+
+        Fixture::from_bytes(manifest, Path::new("p.toml"), &file).map_err(|e| e.to_string())
+    }
+
+    /// What a manifest for AArch64 can say, and what is only for x86.
+    #[test]
+    fn a_manifest_has_to_fit_the_processor() {
+        const X86: &str = "rflags = 2";
+        const AARCH64: &str = "nzcv = 0";
+        const WHOLE: [u64; 2] = [0x40_0000, 0x40_0004];
+        let prepare = |machine: u16, text: &str| region_for(machine, WHOLE, text);
+        let refused = |machine: u16, text: &str, why: &str| {
+            let error = prepare(machine, text).err();
+            let error = error.unwrap_or_else(|| panic!("accepted: {text}"));
+            assert!(error.contains(why), "{text}: {error}");
+        };
+
+        let text = "nzcv = 0x90000000\n[registers]\nx0 = 7\nsp = 16\n\"v31.1\" = 9\nfpcr = 0";
+        let fixture = prepare(EM_AARCH64, text).unwrap();
+        let cpu = &fixture.cpu;
+        assert_eq!((cpu.family, cpu.pc), (Family::Aarch64, 0x40_0000));
+        assert_eq!(cpu.nzcv(), 0x9000_0000);
+        let registers = [Reg::x(0), Reg::SP, Reg::v(31, 1)].map(|r| cpu.reg(r));
+        assert_eq!(registers, [7, 16, 9]);
+        prepare(EM_X86_64, X86).unwrap();
+
+        refused(EM_AARCH64, X86, "needs nzcv");
+        refused(EM_AARCH64, "nzcv = 0\nrflags = 2", "needs nzcv");
+        refused(EM_X86_64, AARCH64, "needs rflags");
+        refused(EM_AARCH64, "nzcv = 0x10000001", "0x1");
+
+        let place = |section: &str, reg: &str| {
+            format!("[[{section}]]\nname = \"a\"\nreg = [\"{reg}\"]\nsize = 8")
+        };
+        for (machine, flags, reg) in [
+            (EM_AARCH64, AARCH64, "rax"),
+            (EM_AARCH64, AARCH64, "xmm0.0"),
+            (EM_X86_64, X86, "x0"),
+            (EM_X86_64, X86, "sp"),
+        ] {
+            let set = format!("{flags}\n[registers]\n\"{reg}\" = 1");
+            refused(machine, &set, reg);
+            for section in ["input", "output"] {
+                let text = format!("{flags}\n{}", place(section, reg));
+                refused(machine, &text, reg);
+            }
+        }
+        // They decide how instructions work, so they are no data.
+        for reg in ["fpcr", "fpsr"] {
+            let text = format!("{AARCH64}\n{}", place("output", reg));
+            refused(EM_AARCH64, &text, "control register");
+        }
+
+        for boundaries in [[0x40_0002, 0x40_0004], [0x40_0000, 0x40_0003]] {
+            let error = region_for(EM_AARCH64, boundaries, AARCH64).err().unwrap();
+            assert!(error.contains("multiples of 4"), "{error}");
+            region_for(EM_X86_64, boundaries, X86).unwrap();
+        }
+    }
+
+    /// The addresses of an AArch64 program can have a bit more.
+    #[test]
+    fn an_aarch64_image_has_its_own_address_space() {
+        let high = 1 << 47;
+        let mut file = elf(high, 120, 4, 4, 5);
+        assert!(load_elf(&file).is_err());
+
+        file[18] = EM_AARCH64 as u8;
+
+        assert_eq!(load_elf(&file).unwrap().prot(high), Some(Prot::CODE));
+        assert!(load_elf(&elf(1 << 48, 120, 4, 4, 5)).is_err());
     }
 
     /// A name means one word, or the place, and not both or two of them.

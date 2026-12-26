@@ -230,7 +230,7 @@ before changing dependencies. The tested host is x86-64 Linux with the
 x86-64-v3 baseline, Rust 1.95 or newer (edition 2024), C++20, CMake 3.26 or
 newer, and Python 3 for the vendored Z3 build.
 
-- Verify `git -C ../rax rev-parse HEAD` against the revision in [DESIGN.md](DESIGN.md).
+- Verify `git -C ../rax4 rev-parse HEAD` against the revision in [DESIGN.md](DESIGN.md).
   Keep RAX's default features disabled, its direct interpreter as the execution
   reference, and the JIT out of the build. Retain the root dependency patches,
   the single vendored Z3 backend, and the tracked lockfile.

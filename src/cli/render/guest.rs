@@ -2,6 +2,7 @@
 //! the selected neighborhood in the browser, with all addresses intact.
 
 use super::escape;
+use devirt::micro::Family;
 use serde_json::Value;
 use std::io::{self, Write};
 
@@ -29,13 +30,18 @@ pub(super) fn html(out: &mut impl Write, flow: &Value, structured: bool) -> io::
     });
     let expanded = if structured { "" } else { " open" };
     let dot = escape(guest["dot"].as_str().unwrap_or_default());
+    let processor = if graph["architecture"].is_null() {
+        Family::X86.name()
+    } else {
+        Family::Aarch64.name()
+    };
 
     writeln!(
         out,
         r#"<details id="guest-flow"{expanded}>
   <summary>Guest blocks<span>{total} · Seed only</span></summary>
   <div class="guest-content">
-    <p>These x86 edges ran on the checked seed. Select an address to follow it.
+    <p>These {processor} edges ran on the checked seed. Select an address to follow it.
       Other inputs can take different edges.</p>
     <div class="guest-tools" hidden>
       <button type="button" id="guest-back" disabled>‹ Back</button>

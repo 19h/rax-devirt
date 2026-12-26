@@ -6,6 +6,12 @@
 //! registers, flags and memory that the terms evaluate to. An input that
 //! violates a constraint has to do the same up to that instruction, and
 //! something else there.
+//!
+//! Programs for x86 are made here, those for AArch64 in `pairs/aarch64.rs`.
+//! The runs are compared in the same way.
+
+#[path = "pairs/aarch64.rs"]
+mod aarch64;
 
 use devirt::cpu::Cpu;
 use devirt::exec::{Access, Executor};
@@ -13,7 +19,7 @@ use devirt::lift;
 use devirt::lockstep::{Failure, Lockstep, What};
 use devirt::machine::{Constraint, Machine, Stop, Why};
 use devirt::mem::{Image, PAGE, Prot};
-use devirt::micro::{Fault, Flag, Place, Reg};
+use devirt::micro::{Family, Fault, Flag, Place, Reg};
 use devirt::term::{LeafKind, TermId};
 use devirt::word;
 use std::collections::BTreeMap;
@@ -327,7 +333,7 @@ fn choose(rng: &mut Rng, p: &Program) -> Vec<Input> {
                 let most = rng.pick(&[20, 20, 20, 100]);
                 Input::Mem(at, (1 + rng.below(most)).min(DATA + DATA_LEN - at))
             }
-            _ => Input::Flag(rng.pick(&Flag::ALL)),
+            _ => Input::Flag(rng.pick(&Flag::X86)),
         }
     };
     (0..count).map(one).collect()
@@ -417,6 +423,14 @@ fn with_terms(p: &Program, inputs: &[Input]) -> (Lockstep, Vec<(usize, usize, us
     (lockstep, parts)
 }
 
+/// Any of the general registers.
+fn general(rng: &mut Rng, family: Family) -> Reg {
+    match family {
+        Family::X86 => Reg::gpr(rng.below(16) as u8),
+        Family::Aarch64 => Reg::x(rng.below(31) as u8),
+    }
+}
+
 /// Other values for some of the inputs.
 fn mutate(rng: &mut Rng, cpu: &Cpu, inputs: &[Input], first: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut out = first.to_vec();
@@ -436,7 +450,7 @@ fn mutate(rng: &mut Rng, cpu: &Cpu, inputs: &[Input], first: &[Vec<u8>]) -> Vec<
                 3 => old.wrapping_add(rng.below(5)).wrapping_sub(2),
                 4 => old ^ rng.next() << rng.below(64),
                 // Makes comparisons of two registers come out equal.
-                5 => cpu.reg(Reg::gpr(rng.below(16) as u8)),
+                5 => cpu.reg(general(rng, cpu.family)),
                 _ => old,
             };
             let n = chunk.len();
@@ -515,7 +529,8 @@ fn compare(
     let theirs = trace(second, n as u64);
     // Flags become terms when they are read, and may bring new variables.
     let m = &mut ours.machine;
-    let flags = Flag::ALL.map(|f| m.flag_term(f));
+    let family = m.cpu.family;
+    let flags: Vec<Option<TermId>> = family.flags().iter().map(|&f| m.flag_term(f)).collect();
     let assignment = assignment(m, parts, values, Some(&theirs));
     let bad = violated(m, &assignment);
     let until = bad.first().map_or(n, |c| c.step as usize);
@@ -542,9 +557,10 @@ fn compare(
         }
         // Another operand, or a trap that comes after the next instruction,
         // need not be seen here. Nor does a branch to the next instruction.
+        let longest = family.longest_instruction() as u64;
         let quiet = |c: &Constraint| match c.why {
             Why::Operand | Why::Fault(Fault::SingleStep | Fault::AlignmentCheck) => true,
-            Why::Branch => next(first).is_some_and(|pc| pc.wrapping_sub(c.pc) < 16),
+            Why::Branch => next(first).is_some_and(|pc| pc.wrapping_sub(c.pc) <= longest),
             _ => false,
         };
         if !effect && !bad.iter().any(quiet) {
@@ -566,11 +582,11 @@ fn compare(
         checks.push((name, number, place, want));
     };
     let theirs = &second.machine.cpu;
-    for r in (0..Reg::COUNT as u8).map(Reg) {
+    for r in family.registers() {
         let term = m.reg_term(r).map(|t| (t, u8::MAX));
         add(r.to_string(), m.cpu.reg(r), term, theirs.reg(r));
     }
-    for (f, term) in Flag::ALL.into_iter().zip(flags) {
+    for (&f, term) in family.flags().iter().zip(flags) {
         let term = term.map(|t| (t, u8::MAX));
         add(format!("{f:?}"), m.cpu.flag(f), term, theirs.flag(f));
     }
@@ -604,13 +620,19 @@ fn compare(
     Ok(())
 }
 
+/// How programs and their inputs are made for one family of processors.
+struct Source {
+    generate: fn(&mut Rng) -> Program,
+    choose: fn(&mut Rng, &Program) -> Vec<Input>,
+}
+
 /// One program with a few choices of inputs.
-fn round(seed: u64, tally: &mut Tally) -> Result<(), String> {
+fn round(source: &Source, seed: u64, tally: &mut Tally) -> Result<(), String> {
     let rng = &mut Rng(seed);
-    let p = generate(rng);
+    let p = (source.generate)(rng);
     tally.programs += 1;
     for _ in 0..3 {
-        let inputs = choose(rng, &p);
+        let inputs = (source.choose)(rng, &p);
         let mut steps = p.steps;
         // Take only as many steps as go well. Inputs in the code end a run, and
         // so does a jump to nowhere. A program that has changed itself while it
@@ -624,7 +646,7 @@ fn round(seed: u64, tally: &mut Tally) -> Result<(), String> {
             };
             match e.what {
                 What::Lift(_) | What::SymbolicCode | What::Exec(_) => {}
-                What::Stop(Stop::Fault(Fault::NonCanonical)) => {}
+                What::Stop(Stop::Fault(Fault::NonCanonical | Fault::PcAlignment)) => {}
                 What::Stop(Stop::Fault(Fault::SingleStep | Fault::AlignmentCheck)) => {}
                 _ => return Err(format!("{inputs:?}: {e}")),
             }
@@ -654,14 +676,15 @@ fn round(seed: u64, tally: &mut Tally) -> Result<(), String> {
     Ok(())
 }
 
-#[test]
-fn terms_predict_runs_with_other_inputs() {
+/// Compare the runs of many programs. A run has to violate a constraint for
+/// each of `reasons` at least once.
+fn check_programs(source: &Source, reasons: &[&str]) {
     const THREADS: u64 = 8;
     let work = |thread: u64| {
         let mut tally = Tally::default();
         let mut wrong = Vec::new();
         for seed in (thread..4000).step_by(THREADS as usize) {
-            if let Err(e) = round(seed, &mut tally) {
+            if let Err(e) = round(source, seed, &mut tally) {
                 wrong.push(format!("seed {seed}: {e}"));
             }
         }
@@ -688,8 +711,40 @@ fn terms_predict_runs_with_other_inputs() {
     let some = wrong[..wrong.len().min(5)].join("\n");
     assert!(wrong.is_empty(), "{} are wrong:\n{some}", wrong.len());
     assert!(same > 10_000 && changed > 100_000);
-    let reasons = "LoadAddress StoreAddress Branch Target Operand Fault(DivideError)";
-    for why in reasons.split(' ') {
-        assert!(sum.other.contains_key(why), "no run violates {why}");
+    for why in reasons {
+        assert!(sum.other.contains_key(*why), "no run violates {why}");
     }
+}
+
+#[test]
+fn terms_predict_runs_with_other_inputs() {
+    let source = Source { generate, choose };
+    let reasons = [
+        "LoadAddress",
+        "StoreAddress",
+        "Branch",
+        "Target",
+        "Operand",
+        "Fault(DivideError)",
+    ];
+
+    check_programs(&source, &reasons);
+}
+
+#[test]
+fn aarch64_terms_predict_runs_with_other_inputs() {
+    let source = Source {
+        generate: aarch64::generate,
+        choose: aarch64::choose,
+    };
+    let reasons = [
+        "LoadAddress",
+        "StoreAddress",
+        "Branch",
+        "Target",
+        "Fault(Misaligned)",
+        "Fault(StackAlignment)",
+    ];
+
+    check_programs(&source, &reasons);
 }

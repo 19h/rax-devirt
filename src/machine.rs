@@ -25,7 +25,7 @@
 use crate::cpu::Cpu;
 use crate::exec::Access;
 use crate::mem::{Denied, Image, Memory};
-use crate::micro::{Fault, Flag, Flow, Micro, Place, Reg, Tmp, Uop};
+use crate::micro::{Family, Fault, Flag, Flow, Micro, Place, Reg, Tmp, Uop};
 use crate::term::{Graph, LeafId, Node, Rom, TermId};
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -247,6 +247,22 @@ pub(crate) fn register_input(
     }
 
     Ok(value)
+}
+
+/// Why a processor cannot go on at the address that an instruction computed.
+fn bad_target(family: Family, target: u64) -> Option<Fault> {
+    match family {
+        Family::X86 => {
+            let is_canonical = word::sext64(target & word::mask(48), 48) as u64 == target;
+
+            (!is_canonical).then_some(Fault::NonCanonical)
+        }
+        Family::Aarch64 => {
+            let is_aligned = target.is_multiple_of(4);
+
+            (!is_aligned).then_some(Fault::PcAlignment)
+        }
+    }
 }
 
 impl Machine {
@@ -627,7 +643,8 @@ impl Machine {
     #[cold]
     fn branch(&mut self, term: TermId, value: u64, next: u64, taken: u64) {
         assert!(self.fork.is_none(), "there is no branch in a block");
-        let most = (self.policy.merge as u64).saturating_mul(15);
+        let longest = self.cpu.family.longest_instruction() as u64;
+        let most = (self.policy.merge as u64).saturating_mul(longest);
         let short = taken > next && taken - next <= most;
         if !short || self.may_end_in((next, taken)) {
             return self.constrain(Why::Branch, term, value);
@@ -722,8 +739,8 @@ impl Machine {
         self.merged.insert(fork.block);
         let (skipped, skip) = (fork.branch.term, fork.branch.value == 1);
         let before = fork.before;
-        for i in 0..Reg::COUNT {
-            let reg = Reg(i as u8);
+        for reg in self.cpu.family.registers() {
+            let i = reg.0 as usize;
             let old = Val {
                 num: before.cpu.reg(reg),
                 term: before.regs[i],
@@ -736,7 +753,7 @@ impl Machine {
             self.cpu.set(reg, one.num);
             self.regs[i] = one.term;
         }
-        for flag in Flag::ALL {
+        for &flag in self.cpu.family.flags() {
             let i = flag as usize;
             let (old, new) = (before.flags[i], self.flags[i]);
             let (old_num, new_num) = (before.cpu.flag(flag), self.cpu.flag(flag));
@@ -1161,8 +1178,8 @@ impl Machine {
             }
             Flow::Indirect { target, .. } => {
                 let num = self.nums[target as usize];
-                if word::sext64(num & word::mask(48), 48) as u64 != num {
-                    return Err(Stop::Fault(Fault::NonCanonical));
+                if let Some(fault) = bad_target(self.cpu.family, num) {
+                    return Err(Stop::Fault(fault));
                 }
                 if let Some(term) = self.tmp_term(target, 64) {
                     self.constrain(Why::Target, term, num);
@@ -1317,14 +1334,14 @@ impl Machine {
         let mut roots = Vec::new();
         let mut expected = Vec::new();
         let mut names = Vec::new();
-        for n in 0..Reg::COUNT as u8 {
-            if let Some(t) = self.regs[n as usize] {
+        for reg in self.cpu.family.registers() {
+            if let Some(t) = self.regs[reg.0 as usize] {
                 roots.push(t);
-                expected.push(self.cpu.reg(Reg(n)));
-                names.push(Reg(n).to_string());
+                expected.push(self.cpu.reg(reg));
+                names.push(reg.to_string());
             }
         }
-        for flag in Flag::ALL {
+        for &flag in self.cpu.family.flags() {
             if let Some(t) = self.flag_term(flag) {
                 roots.push(t);
                 expected.push(self.cpu.flag(flag));

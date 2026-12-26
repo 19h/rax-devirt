@@ -95,6 +95,15 @@ fn display(value: &Value) -> String {
     }
 }
 
+/// The name and the value of the flags in a report.
+fn flags(report: &Value) -> [String; 2] {
+    if report["nzcv"].is_null() {
+        return ["RFLAGS".into(), display(&report["rflags"])];
+    }
+
+    ["NZCV".into(), display(&report["nzcv"])]
+}
+
 fn count(value: &Value) -> String {
     let n = display(value);
     let mut out = String::new();
@@ -165,10 +174,7 @@ pub(super) fn build(command: &Command, r: &Value) -> View {
             v.table(
                 "Image",
                 ["Property", "Value"],
-                [
-                    ["SHA-256".into(), display(&r["sha256"])],
-                    ["RFLAGS".into(), display(&r["rflags"])],
-                ],
+                [["SHA-256".into(), display(&r["sha256"])], flags(r)],
             );
             v.pairs("Registers", &r["registers"]);
             v.pairs("Program exit", &r["end"]);

@@ -3,7 +3,7 @@
 
 use devirt::capture::to_elf;
 use devirt::fixture::load_pe;
-use devirt::mem::{Image, PAGE, Prot, X86Mode};
+use devirt::mem::{Image, Isa, PAGE, Prot};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -618,13 +618,14 @@ fn malformed_inputs_are_diagnosed_before_startup() {
 /// One executable PE section with an uninitialized tail. Leave the data
 /// directories empty because the region is independent of Windows startup.
 fn pe(code: &[u8]) -> Vec<u8> {
-    pe_image(code, X86Mode::Long)
+    pe_image(code, Isa::X86_64)
 }
 
-fn pe_image(code: &[u8], mode: X86Mode) -> Vec<u8> {
-    let (machine, magic, size): (u16, u16, u16) = match mode {
-        X86Mode::I386 => (0x14c, 0x10b, 224),
-        X86Mode::Long => (0x8664, 0x20b, 240),
+fn pe_image(code: &[u8], isa: Isa) -> Vec<u8> {
+    let (machine, magic, size): (u16, u16, u16) = match isa {
+        Isa::I386 => (0x14c, 0x10b, 224),
+        Isa::X86_64 => (0x8664, 0x20b, 240),
+        Isa::Aarch64 => (0xaa64, 0x20b, 240),
     };
     let table = 0x98 + usize::from(size);
     let mut image = vec![0; 1024];
@@ -638,9 +639,11 @@ fn pe_image(code: &[u8], mode: X86Mode) -> Vec<u8> {
     let optional = &mut image[0x98..table];
     optional[..2].copy_from_slice(&magic.to_le_bytes());
     optional[16..20].copy_from_slice(&0x8000u32.to_le_bytes());
-    match mode {
-        X86Mode::I386 => optional[28..32].copy_from_slice(&0x10000u32.to_le_bytes()),
-        X86Mode::Long => optional[24..32].copy_from_slice(&0x10000u64.to_le_bytes()),
+    match isa {
+        Isa::I386 => optional[28..32].copy_from_slice(&0x10000u32.to_le_bytes()),
+        Isa::X86_64 | Isa::Aarch64 => {
+            optional[24..32].copy_from_slice(&0x10000u64.to_le_bytes());
+        }
     }
     optional[32..36].copy_from_slice(&4096u32.to_le_bytes());
     optional[36..40].copy_from_slice(&512u32.to_le_bytes());
@@ -684,7 +687,7 @@ fn pe32_loop_wraps_at_32_bits_and_reads_memory() {
         "--check",
         "x=0xffffffff",
     ];
-    let bytes = pe_image(&code, X86Mode::I386);
+    let bytes = pe_image(&code, Isa::I386);
     let result = image(&bytes, ADDRESS + 6, &args);
 
     assert!(result.status.success(), "{result:?}");
@@ -716,7 +719,7 @@ fn pe32_call_pushes_four_bytes_and_restores_esp() {
         "--check",
         "x=7",
     ];
-    let bytes = pe_image(&code, X86Mode::I386);
+    let bytes = pe_image(&code, Isa::I386);
     let result = image(&bytes, ADDRESS + 5, &args);
 
     assert!(result.status.success(), "{result:?}");
@@ -730,7 +733,7 @@ fn pe32_call_pushes_four_bytes_and_restores_esp() {
 
 #[test]
 fn pe32_pseudocode_uses_the_recovered_input() {
-    let bytes = pe_image(&[0x40, 0x90], X86Mode::I386);
+    let bytes = pe_image(&[0x40, 0x90], Isa::I386);
     let args = ["--input", "x=eax", "--output", "sum=eax", "--pseudocode"];
     let result = image(&bytes, ADDRESS + 1, &args);
 
@@ -743,7 +746,7 @@ fn pe32_pseudocode_uses_the_recovered_input() {
 
 #[test]
 fn pe32_reports_invalid_registers_before_execution() {
-    let bytes = pe_image(&[0x40, 0x90], X86Mode::I386);
+    let bytes = pe_image(&[0x40, 0x90], Isa::I386);
 
     for (place, reason) in [
         ("y=eax:8", "at most 4 bytes"),
@@ -760,10 +763,10 @@ fn pe32_reports_invalid_registers_before_execution() {
 
 #[test]
 fn pe32_rejects_mismatched_headers_and_address_overflow() {
-    let mut bytes = pe_image(&[0x90], X86Mode::I386);
+    let mut bytes = pe_image(&[0x90], Isa::I386);
     let mut loaded = load_pe(&bytes).unwrap();
 
-    assert_eq!(loaded.mode(), X86Mode::I386);
+    assert_eq!(loaded.isa(), Isa::I386);
     assert!(loaded.try_map_zero(1 << 32, 1, Prot::DATA).is_err());
 
     bytes[0x98 + 28..0x98 + 32].copy_from_slice(&0xffff_f000u32.to_le_bytes());
@@ -804,6 +807,233 @@ fn pe_and_headerless_code_share_the_elf_workflow() {
         assert_eq!(report["outputs"][0]["value"], 42);
         assert_eq!(report["checks"][0]["outputs"], json!([0x125e]));
         assert_eq!(report["setup"]["patches"][0]["bytes"], "2a00");
+    }
+}
+
+fn words(code: &[u32]) -> Vec<u8> {
+    code.iter().flat_map(|word| word.to_le_bytes()).collect()
+}
+
+/// One executable arm64 segment at [`ADDRESS`].
+fn macho(code: &[u8]) -> Vec<u8> {
+    const CONTENTS: u64 = 0x1000;
+    let page = PAGE as u64;
+    // The header: magic, processor, variant, program, commands and their size.
+    let mut image = words(&[0xfeed_facf, 0x100_000c, 0, 2, 1, 72, 0, 0]);
+    // LC_SEGMENT_64 with an empty name.
+    image.extend(words(&[0x19, 72, 0, 0, 0, 0]));
+    for number in [ADDRESS, page, CONTENTS, page] {
+        image.extend(number.to_le_bytes());
+    }
+    // Both protections allow to read and execute.
+    image.extend(words(&[5, 5, 0, 0]));
+    image.resize(CONTENTS as usize, 0);
+    image.extend(code);
+    image.resize((CONTENTS + page) as usize, 0);
+
+    image
+}
+
+#[test]
+fn aarch64_code_has_the_same_workflow_in_every_format() {
+    // Load a word at a supplied pointer and add an argument.
+    let code = words(&[
+        0xf940_0022, // ldr x2, [x1]
+        0x8b00_0040, // add x0, x2, x0
+        0xd503_201f, // nop
+    ]);
+    let args = [
+        "--map",
+        "0x58000:4096",
+        "--register",
+        "x1=0x58010",
+        "--data",
+        "0x58010=0x2a:2",
+        "--input",
+        "offset=x0",
+        "--output",
+        "total=x0",
+        "--check",
+        "offset=0x1234",
+    ];
+    let flat_args = [&args[..], &["--raw-base", "0x18000", "--arch", "aarch64"]].concat();
+    let mut linux = Image::for_isa(Isa::Aarch64);
+    linux.map_zero(ADDRESS, PAGE as u64, Prot::CODE);
+    linux.write(ADDRESS, &code).unwrap();
+
+    for (format, bytes, args) in [
+        ("ELF", to_elf(&linux, ADDRESS), &args[..]),
+        ("PE", pe_image(&code, Isa::Aarch64), &args),
+        ("Mach-O", macho(&code), &args),
+        ("flat", code, &flat_args),
+    ] {
+        let result = image(&bytes, ADDRESS + 8, args);
+
+        assert!(result.status.success(), "{format}: {result:?}");
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["outputs"][0]["value"], 42, "{format}");
+        assert_eq!(report["checks"][0]["outputs"], json!([0x125e]), "{format}");
+        assert_eq!(report["setup"]["architecture"], "aarch64", "{format}");
+        assert_eq!(report["setup"]["nzcv"], "0x0", "{format}");
+        assert!(report["setup"]["rflags"].is_null(), "{format}");
+    }
+}
+
+/// The names for halves of registers and for x29 and x30, and the carry.
+#[test]
+fn aarch64_registers_and_flags_can_be_set() {
+    let code = words(&[
+        0x1a1e_0000, // adc w0, w0, w30
+        0x8b00_03bd, // add x29, x29, x0
+        0xd503_201f, // nop
+    ]);
+    let args = [
+        "--raw-base",
+        "0x18000",
+        "--arch",
+        "aarch64",
+        "--nzcv",
+        "0x20000000",
+        "--register",
+        "lr=5",
+        "--register",
+        "fp=0x100",
+        "--input",
+        "x=w0",
+        "--output",
+        "sum=w0",
+        "--output",
+        "frame=fp",
+        "--check",
+        "x=0xffffffff",
+    ];
+
+    let result = image(&code, ADDRESS + 8, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["outputs"][0]["value"], 6);
+    assert_eq!(report["outputs"][0]["bits"], 32);
+    assert_eq!(report["checks"][0]["outputs"], json!([5, 0x105]));
+    let setup = &report["setup"];
+    assert_eq!(setup["nzcv"], "0x20000000");
+    assert_eq!(setup["registers"], json!({"x29": "0x100", "x30": "0x5"}));
+}
+
+#[test]
+fn options_have_to_fit_the_processor() {
+    let nop = words(&[0xd503_201f, 0xd503_201f]);
+    let flat = ["--raw-base", "0x18000", "--arch", "aarch64"];
+    let result = |args: &[&str]| image(&nop, ADDRESS + 4, args);
+
+    for args in [
+        &["--output", "y=x0", "--arch", "aarch64"][..],
+        &["--output", "y=x0", "--rflags", "2", "--nzcv", "0"],
+        &["--output", "y=x0", "--raw-base", "0", "--arch", "arm"],
+        &["--output", "y=w31"],
+    ] {
+        assert_eq!(result(args).status.code(), Some(2), "{args:?}");
+    }
+
+    for (args, reason) in [
+        (&["--output", "y=x0", "--rflags", "2"][..], "needs nzcv"),
+        (&["--output", "y=x0", "--nzcv", "1"], "does not allow: 0x1"),
+        (&["--output", "y=rax"], "rax is not a register of aarch64"),
+        (
+            &["--output", "y=x0", "--register", "rdi=1"],
+            "rdi is not a register of aarch64",
+        ),
+    ] {
+        let result = result(&[&flat, args].concat());
+        let error = String::from_utf8(result.stderr).unwrap();
+
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(error.contains(reason), "{error}");
+    }
+
+    // And x86 has none of what is for AArch64.
+    for (args, reason) in [
+        (["--output", "y=rax", "--nzcv", "0"], "needs rflags"),
+        (
+            ["--output", "y=x0", "--rflags", "2"],
+            "x0 is not a register",
+        ),
+    ] {
+        let result = region(&[0x90, 0x90], &args);
+        let error = String::from_utf8(result.stderr).unwrap();
+
+        assert_eq!(result.status.code(), Some(1), "{args:?}");
+        assert!(error.contains(reason), "{error}");
+    }
+    let result = region(&[0x90, 0x90], &["--output", "y=rax"]);
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert!(report["setup"]["architecture"].is_null());
+    assert_eq!(report["setup"]["rflags"], "0x2");
+}
+
+/// Instructions that are not modelled stop the run and are named.
+#[test]
+fn unsupported_aarch64_instructions_are_refused() {
+    let args = [
+        "--raw-base",
+        "0x18000",
+        "--arch",
+        "aarch64",
+        "--output",
+        "y=x0",
+    ];
+
+    for instruction in [
+        0x1e61_2800, // fadd d0, d0, d1
+        0x4e28_4820, // aese v0.16b, v1.16b
+        0x885f_7c20, // ldxr w0, [x1]
+        0xd53b_e040, // mrs x0, cntvct_el0
+        0xd65f_0bff, // retaa
+        0xd400_0001, // svc #0
+        0x0000_0000, // udf #0
+    ] {
+        let code = words(&[instruction, 0xd503_201f]);
+        let result = image(&code, ADDRESS + 4, &args);
+        let error = String::from_utf8(result.stderr).unwrap();
+
+        assert_eq!(result.status.code(), Some(1), "{instruction:08x}");
+        assert!(result.stdout.is_empty(), "{instruction:08x}");
+        assert!(error.contains("0x18000"), "{error}");
+    }
+}
+
+/// ARM64EC and ARM64X have code for two processors. The load configuration
+/// points to where each part is.
+#[test]
+fn pe_images_for_two_processors_are_refused() {
+    const DIRECTORIES: usize = 0x98 + 108;
+    const LOAD_CONFIGURATION: usize = 10;
+    const SECTION: usize = 512;
+    const AT: usize = 0x40;
+    let entry = DIRECTORIES + 4 + 8 * LOAD_CONFIGURATION;
+
+    for isa in [Isa::X86_64, Isa::Aarch64] {
+        let mut bytes = pe_image(&[], isa);
+        let mut put = |at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        put(DIRECTORIES, 16);
+        put(entry, 0x8000 + AT as u32);
+        put(entry + 4, 0x140);
+        put(SECTION + AT, 0x140);
+
+        assert_eq!(load_pe(&bytes).unwrap().isa(), isa);
+
+        let metadata = SECTION + AT + 0xc8;
+        bytes[metadata..metadata + 8].copy_from_slice(&0x1_8000u64.to_le_bytes());
+
+        let error = load_pe(&bytes).err().unwrap();
+        assert!(error.contains("ARM64EC"), "{error}");
+
+        // An older, shorter configuration has something else there.
+        bytes[SECTION + AT] = 0xc8;
+        bytes[SECTION + AT + 1] = 0;
+        assert_eq!(load_pe(&bytes).unwrap().isa(), isa);
     }
 }
 

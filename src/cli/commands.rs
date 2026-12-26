@@ -9,7 +9,7 @@ use devirt::explore::{self, Explorer, Side};
 use devirt::fixture::hex;
 use devirt::formula::{self, Formula};
 use devirt::machine::Policy;
-use devirt::micro::Reg;
+use devirt::micro::{Family, Reg};
 use devirt::model::{Model, Options, Origin, To, recover};
 use devirt::show;
 use devirt::slice::{Follow, Recording};
@@ -83,22 +83,27 @@ impl CaptureIt {
         let write = std::fs::write(&self.out, &file);
         write.map_err(|e| format!("{}: {e}", self.out.display()))?;
         let mut registers = Map::new();
-        for n in 0..Reg::COUNT as u8 {
-            let value = capture.cpu.reg(Reg(n));
-            if value != 0 && Reg(n) != Reg::SYSTEM_FLAGS {
-                registers.insert(Reg(n).to_string(), format!("{value:#x}").into());
+        let cpu = &capture.cpu;
+        for register in cpu.family.registers() {
+            let value = cpu.reg(register);
+            if value != 0 && register != Reg::SYSTEM_FLAGS {
+                registers.insert(register.to_string(), format!("{value:#x}").into());
             }
         }
         let mut report = json!({
             "sha256": hex(&Sha256::digest(&file)),
             "bytes": file.len(),
             "pages": capture.image.pages().len(),
-            "start": format!("{:#x}", capture.cpu.pc),
-            "rflags": format!("{:#x}", capture.cpu.rflags()),
+            "start": format!("{:#x}", cpu.pc),
             "registers": registers,
             "instructions": capture.instructions,
             "seconds": seconds,
         });
+        let flags = match cpu.family {
+            Family::X86 => cpu.rflags(),
+            Family::Aarch64 => cpu.nzcv(),
+        };
+        catalog::describe_flags(&mut report, cpu.family, flags);
         if !self.no_end {
             let end = capture.finish()?;
             report["end"] = json!({
@@ -441,7 +446,7 @@ impl SliceIt {
             }
             let inputs = fixture.manifest.input.iter();
             let inputs: Vec<String> = inputs.flat_map(|p| slice.start.of(p).into_keys()).collect();
-            let registers = (0..Reg::COUNT as u8).map(Reg);
+            let registers = fixture.cpu.family.registers();
             let registers: Vec<String> = registers
                 .filter(|r| slice.start.regs[r.0 as usize] != 0)
                 .map(|r| r.to_string())

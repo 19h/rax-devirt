@@ -896,7 +896,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::cpu::Cpu;
     use crate::fixture::{Manifest, Place};
-    use crate::mem::{Image, Prot};
+    use crate::mem::{Image, Isa, Prot};
+    use crate::micro::{Family, Reg};
     use crate::summary::summarize;
 
     pub(crate) const CODE: u64 = 0x40_0000;
@@ -905,10 +906,41 @@ pub(crate) mod tests {
     /// Code that takes `x` in rdi and leaves its result in rax. It ends where
     /// its last byte is.
     pub(crate) fn program(code: &[u8], x: u64) -> Fixture {
-        let mut image = Image::new();
+        let mut cpu = Cpu::default();
+        cpu.set_rflags(2);
+        cpu.set(Reg::RSI, DATA);
+        cpu.set(Reg::RSP, DATA + 0x800);
+        let stop = CODE + code.len() as u64 - 1;
+
+        program_for(Isa::X86_64, cpu, code, stop, ["rdi", "rax"], x)
+    }
+
+    /// AArch64 code that takes `x` in x0 and leaves its result there. The data
+    /// is at x1. It ends where its last instruction is.
+    pub(crate) fn aarch64_program(words: &[u32], x: u64) -> Fixture {
+        let code: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let mut cpu = Cpu::new(Family::Aarch64);
+        cpu.set(Reg::x(1), DATA);
+        cpu.set(Reg::SP, DATA + 0x800);
+        let stop = CODE + code.len() as u64 - 4;
+
+        program_for(Isa::Aarch64, cpu, &code, stop, ["x0", "x0"], x)
+    }
+
+    /// A program with the registers that hold its input and its output.
+    fn program_for(
+        isa: Isa,
+        mut cpu: Cpu,
+        code: &[u8],
+        stop: u64,
+        [input, output]: [&str; 2],
+        x: u64,
+    ) -> Fixture {
+        let mut image = Image::for_isa(isa);
         image.map_zero(CODE, 0x1000, Prot::CODE);
         image.map_zero(DATA, 0x1000, Prot::DATA);
         image.write(CODE, code).unwrap();
+        let is_x86 = cpu.family == Family::X86;
         let place = |name: &str, reg: &str| Place {
             name: name.into(),
             reg: vec![reg.into()],
@@ -922,21 +954,16 @@ pub(crate) mod tests {
             elf: "none".into(),
             sha256: String::new(),
             start: CODE,
-            stop: CODE + code.len() as u64 - 1,
-            rflags: 2,
+            stop,
+            rflags: is_x86.then_some(2),
+            nzcv: (!is_x86).then_some(0),
             registers: Default::default(),
             map: Vec::new(),
             patch: Vec::new(),
-            input: vec![place("x", "rdi")],
-            output: vec![place("result", "rax")],
+            input: vec![place("x", input)],
+            output: vec![place("result", output)],
         };
-        let mut cpu = Cpu {
-            pc: CODE,
-            ..Cpu::default()
-        };
-        cpu.set_rflags(2);
-        cpu.set(crate::micro::Reg::RSI, DATA);
-        cpu.set(crate::micro::Reg::RSP, DATA + 0x800);
+        cpu.pc = CODE;
         let mut fixture = Fixture {
             manifest,
             image,

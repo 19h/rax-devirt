@@ -2,14 +2,15 @@
 //! manifest, snapshot file or second invocation.
 
 use super::Error;
-use super::args::{Direct, Run};
+use super::args::{Architecture, Direct, Run};
 use super::catalog;
 use super::changes::Changes;
 use devirt::Fixture;
 use devirt::capture::{self, Capture};
 use devirt::devirtualize::Options;
-use devirt::fixture::{FixtureError, Manifest, hex};
-use devirt::micro::Reg;
+use devirt::fixture::{FixtureError, Manifest, hex, processor};
+use devirt::mem::Isa;
+use devirt::micro::{Family, Reg};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -79,12 +80,26 @@ impl Direct {
         };
 
         manifest.sha256 = hex(&Sha256::digest(&bytes));
+
+        if manifest.family().is_none() {
+            // A file that no loader takes is refused below.
+            set_default_flags(&mut manifest, processor(&bytes).unwrap_or_default());
+        }
+
         let fixture = match self.raw_base {
-            Some(base) => Fixture::from_flat(manifest, path, &bytes, base)?,
+            Some(base) => Fixture::from_flat_in(self.raw_isa(), manifest, path, &bytes, base)?,
             None => Fixture::from_bytes(manifest, path, &bytes)?,
         };
 
         Ok((fixture, startup))
+    }
+
+    /// The instruction set of code without a header.
+    fn raw_isa(&self) -> Isa {
+        match self.arch {
+            None | Some(Architecture::X86_64) => Isa::X86_64,
+            Some(Architecture::Aarch64) => Isa::Aarch64,
+        }
     }
 
     fn declaration(&self, path: &Path) -> Result<Manifest, Error> {
@@ -101,7 +116,7 @@ impl Direct {
 
         let file = path.file_name().ok_or("expected a program image")?;
 
-        Ok(Manifest {
+        let mut manifest = Manifest {
             name: file.to_string_lossy().into_owned(),
             about: String::new(),
             elf: file.into(),
@@ -110,11 +125,19 @@ impl Direct {
             stop,
             input,
             output,
-            rflags: self.rflags.unwrap_or(2),
+            rflags: self.rflags,
+            nzcv: self.nzcv,
             registers: self.register.iter().cloned().collect(),
             map: self.map.clone(),
             patch: self.data.clone(),
-        })
+        };
+
+        // The header of any other image names the processor when it is read.
+        if manifest.family().is_none() && self.raw_base.is_some() {
+            set_default_flags(&mut manifest, self.raw_isa().family());
+        }
+
+        Ok(manifest)
     }
 
     fn snapshot(&self, path: &Path, manifest: &mut Manifest) -> Result<(Vec<u8>, Value), Error> {
@@ -127,10 +150,12 @@ impl Direct {
         let bytes = read(path)?;
         let capture = Capture::from_bytes(path, bytes, stdin, manifest.start, limit)?;
 
-        manifest.rflags = capture.cpu.rflags();
+        match capture.cpu.family {
+            Family::X86 => manifest.rflags = Some(capture.cpu.rflags()),
+            Family::Aarch64 => manifest.nzcv = Some(capture.cpu.nzcv()),
+        }
 
-        for index in 0..Reg::COUNT as u8 {
-            let register = Reg(index);
+        for register in capture.cpu.family.registers() {
             let value = capture.cpu.reg(register);
 
             if register != Reg::SYSTEM_FLAGS && value != 0 {
@@ -148,6 +173,15 @@ impl Direct {
         });
 
         Ok((bytes, startup))
+    }
+}
+
+/// The flags of a region that starts with none of them set.
+fn set_default_flags(manifest: &mut Manifest, family: Family) {
+    match family {
+        // Bit 1 is always set.
+        Family::X86 => manifest.rflags = Some(2),
+        Family::Aarch64 => manifest.nzcv = Some(0),
     }
 }
 

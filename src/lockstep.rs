@@ -14,7 +14,7 @@ use crate::fixture::Fixture;
 use crate::lift::{self, LiftError};
 use crate::machine::{Machine, Stage, Stop};
 use crate::mem::{Image, Memory, PAGE};
-use crate::micro::{Fault, Flow, Micro, Uop};
+use crate::micro::{Fault, Flow, LONGEST_INSTRUCTION, Micro, Uop};
 use crate::term::TermId;
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -62,7 +62,10 @@ impl What {
             // RAX executes these, and only what comes after goes wrong.
             What::Stop(Stop::Fault(fault)) => matches!(
                 fault,
-                Fault::NonCanonical | Fault::AlignmentCheck | Fault::SingleStep
+                Fault::NonCanonical
+                    | Fault::PcAlignment
+                    | Fault::AlignmentCheck
+                    | Fault::SingleStep
             ),
             What::Stop(Stop::Memory(_)) | What::State(_) | What::Accesses { .. } => false,
             What::Memory { .. } | What::Passed => false,
@@ -121,9 +124,9 @@ impl Code {
         let at = match self.index.get(&pc) {
             Some(&at) => at,
             None => {
-                let mut bytes = [0; 15];
+                let mut bytes = [0; LONGEST_INSTRUCTION];
                 let n = mem.fetch(pc, &mut bytes);
-                let micro = lift::translate_in(mem.image().mode(), pc, &bytes[..n])?;
+                let micro = lift::translate_in(mem.image().isa(), pc, &bytes[..n])?;
                 if mem.has_term(pc, micro.len as u64) {
                     return Err(What::SymbolicCode);
                 }
@@ -284,7 +287,7 @@ impl Lockstep {
                     Err(what) => what,
                 }
             };
-            let mut code = [0; 15];
+            let mut code = [0; LONGEST_INSTRUCTION];
             let n = self.machine.mem.fetch(pc, &mut code);
             return Err(Failure {
                 step,
@@ -347,8 +350,8 @@ impl Lockstep {
                 }
             }
             Err(_) => {
-                for i in 0..15 {
-                    let addr = pc.wrapping_add(i);
+                for i in 0..machine.cpu.family.longest_instruction() {
+                    let addr = pc.wrapping_add(i as u64);
                     terms.extend(machine.mem.load_term(&mut machine.graph, addr, 1));
                 }
             }

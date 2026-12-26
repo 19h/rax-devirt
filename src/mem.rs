@@ -11,14 +11,13 @@
 //! snapshot with a missing page is found at the first read of it. Writing to a
 //! read-only page is an error too.
 
+use crate::micro::{Family, LONGEST_INSTRUCTION};
 use crate::term::{Graph, Rom, TermId};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 pub const PAGE: usize = 4096;
 const OFFSET: u64 = PAGE as u64 - 1;
-/// End of the addresses that a program can have.
-const USER_END: u64 = 1 << 47;
 /// Pages that an image from a file may have: 4 GiB.
 const MOST_PAGES: u64 = 1 << 20;
 
@@ -61,18 +60,38 @@ struct ImagePage {
     prot: Prot,
 }
 
-/// Instruction decoding and address width for a single image.
+/// The instruction set of a single image, which decides how its code is decoded
+/// and which addresses it can have.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum X86Mode {
+pub enum Isa {
     I386,
     #[default]
-    Long,
+    X86_64,
+    Aarch64,
+}
+
+impl Isa {
+    /// The registers and flags that its instructions work on.
+    pub const fn family(self) -> Family {
+        match self {
+            Isa::I386 | Isa::X86_64 => Family::X86,
+            Isa::Aarch64 => Family::Aarch64,
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Isa::I386 => "i386",
+            Isa::X86_64 => "x86-64",
+            Isa::Aarch64 => "aarch64",
+        }
+    }
 }
 
 /// The initial memory of a run.
 #[derive(Clone)]
 pub struct Image {
-    mode: X86Mode,
+    isa: Isa,
     pages: FxHashMap<u64, ImagePage>,
     zero: Arc<Bytes>,
 }
@@ -85,24 +104,26 @@ impl Default for Image {
 
 impl Image {
     pub fn new() -> Image {
-        Self::with_mode(X86Mode::Long)
+        Self::for_isa(Isa::X86_64)
     }
 
-    pub fn with_mode(mode: X86Mode) -> Image {
+    pub fn for_isa(isa: Isa) -> Image {
         Image {
-            mode,
+            isa,
             pages: FxHashMap::default(),
             zero: Arc::new([0; PAGE]),
         }
     }
 
-    pub fn mode(&self) -> X86Mode {
-        self.mode
+    pub fn isa(&self) -> Isa {
+        self.isa
     }
 
     /// Validate a span before allocating either its pages or its word schema.
-    pub(crate) fn page_count(start: u64, len: u64) -> Result<u64, String> {
-        let end = start.checked_add(len).filter(|&end| end <= USER_END);
+    pub(crate) fn page_count(family: Family, start: u64, len: u64) -> Result<u64, String> {
+        let end = start
+            .checked_add(len)
+            .filter(|&end| end <= family.address_end());
         let Some(end) = end.filter(|_| len > 0) else {
             return Err(format!("{len:#x} bytes at {start:#x} are no user memory"));
         };
@@ -120,9 +141,9 @@ impl Image {
     /// as well and there are not too many. Otherwise nothing is mapped, and the
     /// error says why.
     pub fn try_map_zero(&mut self, start: u64, len: u64, prot: Prot) -> Result<(), String> {
-        let count = Self::page_count(start, len)?;
+        let count = Self::page_count(self.isa.family(), start, len)?;
 
-        if self.mode == X86Mode::I386 && start + len > 1 << 32 {
+        if self.isa == Isa::I386 && start + len > 1 << 32 {
             return Err(format!(
                 "{len:#x} bytes at {start:#x} exceed i386 address space"
             ));
@@ -396,17 +417,18 @@ impl Memory {
         }
     }
 
-    /// Copy the instruction bytes at `pc`: up to 15, fewer if the code ends
-    /// before. Returns how many there are.
-    pub fn fetch(&mut self, pc: u64, out: &mut [u8; 15]) -> usize {
+    /// Copy the instruction bytes at `pc`: as many as the longest instruction
+    /// has, fewer if the code ends before. Returns how many there are.
+    pub fn fetch(&mut self, pc: u64, out: &mut [u8; LONGEST_INSTRUCTION]) -> usize {
+        let most = self.image.isa.family().longest_instruction();
         let mut done = 0;
-        while done < out.len() {
+        while done < most {
             let a = pc.wrapping_add(done as u64);
             let Some(page) = self.page(a).filter(|&p| self.pages[p].executable) else {
                 break;
             };
             let at = (a & OFFSET) as usize;
-            let n = (PAGE - at).min(out.len() - done);
+            let n = (PAGE - at).min(most - done);
             out[done..done + n].copy_from_slice(&self.pages[page].bytes[at..at + n]);
             done += n;
         }

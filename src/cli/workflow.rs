@@ -299,17 +299,21 @@ fn setup(manifest: &Manifest, args: &Run) -> Value {
         .map(|(name, value)| (name.clone(), json!(format!("{value:#x}"))))
         .collect();
 
-    json!({
+    let mut setup = json!({
         "target": args.program.inputs.manifest.to_string_lossy(),
         "layout": args.region.layout.as_ref().map(|path| path.to_string_lossy()),
         "raw_base": args.region.raw_base.map(|base| format!("{base:#x}")),
-        "rflags": format!("{:#x}", manifest.rflags),
         "registers": registers,
         "inputs": locations(&manifest.input),
         "outputs": locations(&manifest.output),
         "maps": catalog::maps(manifest),
         "patches": catalog::patches(manifest),
-    })
+    });
+    let family = manifest.family().expect("checked with the image");
+    let flags = manifest.rflags.or(manifest.nzcv);
+    catalog::describe_flags(&mut setup, family, flags.expect("those of the family"));
+
+    setup
 }
 
 fn locations(places: &[Place]) -> Vec<Value> {

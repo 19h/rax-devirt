@@ -4,7 +4,7 @@ use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use devirt::fixture::{Patch, Place, Region, hex};
-use devirt::micro::Reg;
+use devirt::micro::{Family, Reg};
 use devirt::{ReplayOptions, detect, formula, model, slice::Follow};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -24,7 +24,7 @@ pub(super) enum Format {
     Html,
 }
 
-/// Devirtualize x86 regions and check the results against RAX.
+/// Devirtualize x86 and AArch64 regions and check the results against RAX.
 #[derive(Parser)]
 #[command(
     version,
@@ -193,7 +193,7 @@ pub(super) enum Language {
 #[command(mut_arg("manifest", |argument| argument
     .value_name("TARGET")
     .requires_if("-", "region")
-    .help("Fixture ID, TOML path, or x86 image with --start or --layout. Use - to pipe an image")))]
+    .help("Fixture ID, TOML path, or an image with --start or --layout. Use - to pipe an image")))]
 #[command(mut_arg("set", |argument| argument
     .help("Apply NAME=NUMBER or NAME=@FILE to the seed, in argument order")))]
 #[command(mut_arg("limit", |argument| argument.value_parser(clap::value_parser!(u64).range(1..))))]
@@ -209,7 +209,7 @@ pub(super) struct Run {
     /// Emit the control-flow graph as DOT. Oversized programs use the guest graph.
     #[arg(long)]
     pub cfg: bool,
-    /// Emit the x86 blocks and edges executed by the seed as Graphviz DOT.
+    /// Emit the guest blocks and edges executed by the seed as Graphviz DOT.
     #[arg(long)]
     pub guest_cfg: bool,
     /// Follow the seed through the pseudocode. Keep the first 4096 steps by
@@ -276,11 +276,20 @@ pub(super) struct Run {
     pub region: Direct,
 }
 
+/// The instruction set of code that has no header to say it.
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum Architecture {
+    #[value(name = "x86-64")]
+    X86_64,
+    #[value(name = "aarch64", alias = "arm64")]
+    Aarch64,
+}
+
 #[derive(Args)]
 #[command(group(ArgGroup::new("region").args(["start", "layout"])))]
-#[command(next_help_heading = "Direct x86 input")]
+#[command(next_help_heading = "Direct image input")]
 pub(super) struct Direct {
-    /// Start a region at this address in an x86-64 ELF, i386 PE32, PE32+ or flat x86-64 image.
+    /// Start a region at this address in an ELF, PE, arm64 Mach-O or flat image.
     #[arg(long, visible_alias = "entry", value_parser = number, requires_all = ["stop", "output"])]
     pub start: Option<u64>,
     /// Exclusive end address of the region.
@@ -289,7 +298,7 @@ pub(super) struct Direct {
     /// Name an input. Use REG+REG for mirrors or @ADDRESS for memory.
     #[arg(long, value_name = "NAME=LOCATION[:BYTES]", value_parser = place, requires = "start")]
     pub input: Vec<Place>,
-    /// Name an output in a register or at @ADDRESS. Use eax for 4 bytes or rax for 8.
+    /// Name an output in a register or at @ADDRESS. Use eax or w0 for 4 bytes, rax or x0 for 8.
     #[arg(long, value_name = "NAME=LOCATION[:BYTES]", value_parser = output, requires = "start")]
     pub output: Vec<Place>,
     /// Reuse only the start, stop and input/output declarations of a manifest.
@@ -298,6 +307,9 @@ pub(super) struct Direct {
     /// Load headerless machine code at this base address.
     #[arg(long, value_name = "ADDRESS", value_parser = number, requires = "region")]
     pub raw_base: Option<u64>,
+    /// Instruction set of the headerless code. Defaults to x86-64.
+    #[arg(long, value_enum, requires = "raw_base")]
+    pub arch: Option<Architecture>,
     /// Set an initial register. Repeat for more registers.
     #[arg(long, value_name = "REG=VALUE", value_parser = register, requires = "region")]
     pub register: Vec<(String, u64)>,
@@ -307,14 +319,17 @@ pub(super) struct Direct {
     /// Initialize a mapped little-endian word. Use eax for 4 bytes or rax for 8.
     #[arg(long, value_name = "ADDRESS=NUMBER[:BYTES]", value_parser = data, requires = "region")]
     pub data: Vec<Patch>,
-    /// Initial flag register for a direct start.
+    /// Initial flag register for a direct start of x86 code.
     #[arg(long, value_parser = number, requires = "region")]
     pub rflags: Option<u64>,
+    /// Initial N, Z, C and V for a direct start of AArch64 code, in bits 31 to 28.
+    #[arg(long, value_parser = number, requires = "region", conflicts_with = "rflags")]
+    pub nzcv: Option<u64>,
     /// Start the Linux ELF in RAX and capture its state at the region in memory.
     #[arg(
         long,
         requires = "region",
-        conflicts_with_all = ["register", "map", "data", "rflags", "raw_base"],
+        conflicts_with_all = ["register", "map", "data", "rflags", "nzcv", "raw_base"],
     )]
     pub capture: bool,
     /// Standard input for the captured Linux program. Use - to pipe guest data.
@@ -445,8 +460,14 @@ fn split(text: &str) -> Result<(&str, &str), String> {
     Ok((name, value))
 }
 
+/// The register whose low half has the name: eax to edi, or w0 to w30.
 fn dword_register(text: &str) -> Option<Reg> {
     let name = text.to_ascii_lowercase();
+
+    if let Some(number) = name.strip_prefix('w') {
+        return Reg::from_name(&format!("x{number}")).filter(|reg| reg.family() == Family::Aarch64);
+    }
+
     let suffix = name.strip_prefix('e')?;
 
     Reg::from_name(&format!("r{suffix}")).filter(|reg| reg.0 <= Reg::RDI.0)
@@ -456,6 +477,12 @@ fn register_name(text: &str) -> Result<String, String> {
     if let Some(reg) = dword_register(text) {
         return Ok(reg.to_string());
     }
+
+    let text = match text {
+        "fp" => "x29",
+        "lr" => "x30",
+        _ => text,
+    };
 
     if Reg::from_name(text).is_none_or(|reg| reg == Reg::SYSTEM_FLAGS) {
         return Err(format!("unknown register {text:?}"));

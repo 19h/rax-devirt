@@ -1,16 +1,23 @@
 //! Map a PE at its preferred base for isolated, self-contained regions.
 //! No Windows loader, imports, relocations or TLS initialization are implied.
 
-use crate::mem::{Image, Prot, X86Mode};
+use crate::mem::{Image, Isa, Prot};
+use goblin::pe::data_directories::DataDirectory;
 use goblin::pe::header::{
-    COFF_MACHINE_X86, COFF_MACHINE_X86_64, Header, PE_MAGIC, SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
+    COFF_MACHINE_ARM64, COFF_MACHINE_X86, COFF_MACHINE_X86_64, Header, PE_MAGIC,
+    SIZEOF_COFF_HEADER, SIZEOF_PE_MAGIC,
 };
 use goblin::pe::optional_header::{MAGIC_32, MAGIC_64};
 use goblin::pe::section_table::{IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_WRITE, SectionTable};
 
-/// Load the headers and non-overlapping sections of an x86 PE32 or PE32+ image.
-/// Uninitialized virtual tails are zero. Refuse truncated contents or a
-/// section that extends outside the declared image.
+/// Where the 64-bit load configuration points to the description of an image
+/// with code for two processors. The configuration starts with its own size.
+const HYBRID_METADATA: u64 = 0xc8;
+
+/// Load the headers and non-overlapping sections of an x86 PE32 or PE32+ image
+/// or an ARM64 PE32+ image. Uninitialized virtual tails are zero. Refuse
+/// truncated contents, a section that extends outside the declared image, and
+/// ARM64EC and ARM64X, which mix two instruction sets.
 pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
     let header = Header::parse(bytes).map_err(|error| error.to_string())?;
     let coff = header.coff_header;
@@ -20,10 +27,15 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
         return Err("invalid PE signature".into());
     }
 
-    let mode = match (coff.machine, optional.standard_fields.magic) {
-        (COFF_MACHINE_X86, MAGIC_32) => X86Mode::I386,
-        (COFF_MACHINE_X86_64, MAGIC_64) => X86Mode::Long,
-        _ => return Err("expected i386 PE32 or x86-64 PE32+ with matching headers".into()),
+    let isa = match (coff.machine, optional.standard_fields.magic) {
+        (COFF_MACHINE_X86, MAGIC_32) => Isa::I386,
+        (COFF_MACHINE_X86_64, MAGIC_64) => Isa::X86_64,
+        (COFF_MACHINE_ARM64, MAGIC_64) => Isa::Aarch64,
+        _ => {
+            let expected = "i386 PE32, x86-64 PE32+ or ARM64 PE32+";
+
+            return Err(format!("expected {expected} with matching headers"));
+        }
     };
 
     let fields = optional.windows_fields;
@@ -31,7 +43,7 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
     let headers = fields.size_of_headers as usize;
     let size = u64::from(fields.size_of_image);
 
-    if mode == X86Mode::I386 && base + size > 1 << 32 {
+    if isa == Isa::I386 && base + size > 1 << 32 {
         return Err("PE32 image exceeds i386 address space".into());
     }
 
@@ -51,7 +63,7 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
         return Err("PE section table extends beyond the headers".into());
     }
 
-    let mut image = Image::with_mode(mode);
+    let mut image = Image::for_isa(isa);
     image.try_map_zero(base, headers as u64, Prot::READ)?;
     image
         .write(base, &bytes[..headers])
@@ -86,7 +98,31 @@ pub fn load_pe(bytes: &[u8]) -> Result<Image, String> {
         previous_end = start + length;
     }
 
+    let configuration = optional.data_directories.get_load_config_table();
+
+    if isa != Isa::I386 && configuration.is_some_and(|table| is_hybrid(&image, base, table)) {
+        return Err("ARM64EC and ARM64X images are not supported".into());
+    }
+
     Ok(image)
+}
+
+/// Whether a mapped 64-bit image has code for ARM64 beside x86-64.
+fn is_hybrid(image: &Image, base: u64, configuration: &DataDirectory) -> bool {
+    let start = base + u64::from(configuration.virtual_address);
+    let number = |at: u64, size: usize| {
+        let bytes = image.read(at, size)?;
+
+        Some(
+            bytes
+                .iter()
+                .rev()
+                .fold(0, |n, &byte| n << 8 | u64::from(byte)),
+        )
+    };
+    let has_field = number(start, 4).is_some_and(|size| size >= HYBRID_METADATA + 8);
+
+    has_field && number(start + HYBRID_METADATA, 8).is_some_and(|metadata| metadata != 0)
 }
 
 fn contents<'a>(

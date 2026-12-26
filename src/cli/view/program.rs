@@ -97,6 +97,7 @@ fn guard_sites(report: &Value) -> Value {
 
 fn region(view: &mut View, report: &Value) {
     let setup = &report["setup"];
+    let [flags, value] = super::flags(setup);
     let mut details = vec![
         ["Target".into(), display(&setup["target"])],
         ["Start".into(), display(&report["start"])],
@@ -104,10 +105,14 @@ fn region(view: &mut View, report: &Value) {
         ["SHA-256".into(), display(&report["sha256"])],
         ["Instruction budget".into(), count(&report["limit"])],
         ["Table bytes".into(), count(&report["size"]["table_bytes"])],
-        ["Initial RFLAGS".into(), display(&setup["rflags"])],
+        [format!("Initial {flags}"), value],
     ];
 
-    for (label, key) in [("Layout", "layout"), ("Raw base", "raw_base")] {
+    for (label, key) in [
+        ("Architecture", "architecture"),
+        ("Layout", "layout"),
+        ("Raw base", "raw_base"),
+    ] {
         if !setup[key].is_null() {
             details.push([label.into(), display(&setup[key])]);
         }

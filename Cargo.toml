@@ -3,7 +3,7 @@ name = "devirt"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Recover computations from protected x86-64 code: RAX executes and lifts, z3 proves"
+description = "Recover computations from protected x86 and AArch64 code: RAX executes and lifts, z3 proves"
 publish = false
 
 # Built on its own, against the adjacent RAX checkout.
@@ -19,9 +19,14 @@ path = "src/main.rs"
 
 [dependencies]
 # RAX is the only decoder, executor and lifter. Pinned by commit in DESIGN.md:
-# 2fb910cee326b180f34e2a981c46cd85bb6a9bd9. The JIT stays out: single steps
-# never use it, and no recorded value may come from it.
-rax = { path = "../rax", default-features = false }
+# 1999684dc1b2b586182e299fc46a5f9a8d252c01. The JIT stays out: single steps
+# never use it, and no recorded value may come from it. The Linux personality
+# is what `capture` runs programs with.
+rax = { path = "../rax4", default-features = false, features = [
+    "guest-x86_64",
+    "guest-arm",
+    "user-linux",
+] }
 # Exactly one Z3 backend may be selected. With none or several, z3-sys falls
 # back to pkg-config and would link whatever the host has installed.
 z3 = { version = "=0.25.0", default-features = false, features = ["vendored"] }
@@ -35,10 +40,9 @@ sha2 = "=0.10.9"
 thiserror = "2.0"
 toml = "1.1"
 
-# RAX's own patches do not apply when it is built as a dependency.
+# RAX's own patch does not apply when it is built as a dependency.
 [patch.crates-io]
-linux-loader = { git = "https://github.com/19h/linux-loader", rev = "f745b555942c4e840a784bca61e6f3976d101960" }
-vm-memory = { path = "../rax/vendor/vm-memory" }
+vm-memory = { path = "../rax4/vendor/vm-memory" }
 
 [lints.rust]
 unsafe_code = "deny"

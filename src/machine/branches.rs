@@ -291,7 +291,7 @@ impl Program {
 /// words of eight bytes.
 fn numbers(machine: &mut Machine) -> Vec<u64> {
     let mut out: Vec<u64> = (0..16).map(|n| machine.cpu.reg(Reg::gpr(n))).collect();
-    out.extend(Flag::ALL.map(|flag| machine.cpu.flag(flag)));
+    out.extend(Flag::X86.map(|flag| machine.cpu.flag(flag)));
     out.extend(words().map(|at| machine.mem.load(at, 8).unwrap()));
     out
 }
@@ -300,7 +300,7 @@ fn numbers(machine: &mut Machine) -> Vec<u64> {
 fn terms(machine: &mut Machine) -> Vec<TermId> {
     let numbers = numbers(machine);
     let mut terms: Vec<Option<TermId>> = (0..16).map(|n| machine.reg_term(Reg::gpr(n))).collect();
-    terms.extend(Flag::ALL.map(|flag| machine.flag_term(flag)));
+    terms.extend(Flag::X86.map(|flag| machine.flag_term(flag)));
     terms.extend(words().map(|at| machine.mem.load_term(&mut machine.graph, at, 8)));
     let width = |i: usize| if (16..23).contains(&i) { 1 } else { 64 };
     let all = terms.into_iter().zip(numbers).enumerate();

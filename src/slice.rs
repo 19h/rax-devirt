@@ -91,7 +91,7 @@ struct Code {
 pub struct Bits {
     pub regs: [u64; Reg::COUNT],
     /// One bit for each [`Flag`], by its number.
-    pub flags: u8,
+    pub flags: u16,
     /// By address divided by eight.
     words: FxHashMap<u64, u64>,
 }
@@ -591,7 +591,7 @@ impl Walk<'_> {
                     self.state.regs[reg.0 as usize] |= self.result(dst);
                 }
                 Uop::GetFlag { dst, flag } => {
-                    self.state.flags |= ((self.result(dst) & 1) as u8) << flag as u8;
+                    self.state.flags |= ((self.result(dst) & 1) as u16) << flag as u8;
                 }
                 Uop::Un { op, w, dst, a } => {
                     let bits = self.computed(dst);
@@ -717,7 +717,7 @@ impl Noise {
 /// The state of a run on numbers alone.
 struct Run<'a> {
     regs: [u64; Reg::COUNT],
-    flags: u8,
+    flags: u16,
     /// Every byte that was read or written.
     bytes: FxHashMap<u64, u8>,
     image: &'a Image,
@@ -735,11 +735,12 @@ impl<'a> Run<'a> {
             let right = right.map_or(u64::MAX, |bits| bits.regs[r]);
             noise.mix(start.lanes[r], right)
         });
-        let flags = Flag::ALL.map(|f| (start.flag(f) as u8) << f as u8);
+        let flags = start.family.flags().iter();
+        let flags: u64 = flags.map(|&f| start.flag(f) << f as u8).sum();
         let right_flags = right.map_or(u64::MAX, |bits| bits.flags as u64);
         Run {
             regs,
-            flags: noise.mix(flags.into_iter().sum::<u8>() as u64, right_flags) as u8,
+            flags: noise.mix(flags, right_flags) as u16,
             bytes: FxHashMap::default(),
             image: &recording.image,
             right,
@@ -1344,7 +1345,7 @@ mod tests {
                     start.set(reg, kinds[noise.next() as usize % 4]);
                     let (a, dst, w) = (i as Tmp, i as Tmp + 3, widths[i]);
                     ops.push(Uop::Get { dst: a, reg });
-                    ops.push(if noise.next() % 4 == 0 {
+                    ops.push(if noise.next().is_multiple_of(4) {
                         // Mostly less than the width, for shifts.
                         let value = (any % (w as u64 + 8)) & mask(w);
                         Uop::Const { dst, w, value }

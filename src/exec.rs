@@ -1,4 +1,4 @@
-//! The executor: RAX's direct x86 interpreter, one instruction at a time.
+//! The executor: RAX's direct interpreters, one instruction at a time.
 //!
 //! This is what every translation is checked against. It reports the registers
 //! after each step and every data access the step made. No code is compiled and
@@ -9,15 +9,16 @@
 //! runs from the same state are identical.
 
 use crate::cpu::Cpu;
-use crate::mem::{Image, PAGE, X86Mode};
-use crate::micro::Reg;
-use rax::cpu::{MemAccess, MemRecord, Registers, VCpu};
+use crate::mem::{Image, Isa, PAGE};
 use rax::timing::{ClockMode, TimingContext, TimingGuard};
-use rax::user::cpu::x86_64::{RESERVED_PHYS, X86Exit, X86UserCpu};
+use rax::user::cpu::x86_64::RESERVED_PHYS;
 use rax::user::mm::{AddressSpace, Mapping, Perms, SpaceConfig};
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+
+pub(crate) mod aarch64;
+pub(crate) mod x86;
 
 /// One data access of up to eight bytes. A wider one is reported in parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,17 +37,71 @@ pub enum ExecError {
     Stopped { pc: u64, why: String },
     #[error("RAX reported a {size}-byte access at {addr:#x}, which is not checked")]
     WideAccess { addr: u64, size: u8 },
+    #[error("RAX reported a vector access at {addr:#x} with missing or repeated bytes")]
+    Scattered { addr: u64 },
     /// The state is of no use after this.
     #[error("RAX panicked at {pc:#x}")]
     Panicked { pc: u64 },
 }
 
+/// The processor that runs the thread.
+enum Guest {
+    X86(Box<x86::Guest>),
+    Aarch64(Box<aarch64::Guest>),
+}
+
+impl Guest {
+    fn new(space: &AddressSpace, isa: Isa) -> Result<Guest, ExecError> {
+        match isa {
+            Isa::I386 | Isa::X86_64 => Ok(Guest::X86(Box::new(x86::Guest::new(space, isa)))),
+            Isa::Aarch64 => Ok(Guest::Aarch64(Box::new(aarch64::Guest::new(space)?))),
+        }
+    }
+
+    #[inline(always)]
+    fn pc(&self) -> u64 {
+        match self {
+            Guest::X86(guest) => guest.pc(),
+            Guest::Aarch64(guest) => guest.pc(),
+        }
+    }
+
+    fn set_state(&mut self, cpu: &Cpu) {
+        match self {
+            Guest::X86(guest) => guest.set_state(cpu),
+            Guest::Aarch64(guest) => guest.set_state(cpu),
+        }
+    }
+
+    fn state(&self) -> Cpu {
+        match self {
+            Guest::X86(guest) => guest.state(),
+            Guest::Aarch64(guest) => guest.state(),
+        }
+    }
+
+    #[inline(always)]
+    fn step(&mut self, pc: u64) -> Result<(), ExecError> {
+        match self {
+            Guest::X86(guest) => guest.step(pc),
+            Guest::Aarch64(guest) => guest.step(pc),
+        }
+    }
+
+    #[inline(always)]
+    fn report(&self, out: &mut Vec<Access>) -> Result<(), ExecError> {
+        match self {
+            Guest::X86(guest) => guest.report(out),
+            Guest::Aarch64(guest) => guest.report(out),
+        }
+    }
+}
+
 /// A guest thread and its memory.
 pub struct Executor {
-    cpu: X86UserCpu,
+    guest: Guest,
     space: AddressSpace,
     clock: Arc<TimingContext>,
-    records: Vec<MemRecord>,
     accesses: Vec<Access>,
 }
 
@@ -58,7 +113,7 @@ impl Executor {
         let failed = |e: &dyn std::fmt::Display| ExecError::Memory(e.to_string());
         let pages = image.pages();
         let space = AddressSpace::new(SpaceConfig {
-            va_limit: 1 << 47,
+            va_limit: image.isa().family().address_end(),
             arena_bytes: (pages.len() as u64 + SPARE_FRAMES) * PAGE as u64,
             reserved_phys: RESERVED_PHYS.to_vec(),
         })
@@ -87,14 +142,10 @@ impl Executor {
             }
             at += n;
         }
-        let mut cpu = X86UserCpu::new(&space);
-        cpu.set_compat(image.mode() == X86Mode::I386);
-        cpu.vcpu_mut().set_mem_recording(true);
         let mut exec = Executor {
-            cpu,
+            guest: Guest::new(&space, image.isa())?,
             space,
             clock: Arc::new(TimingContext::with_mode(ClockMode::Retired)),
-            records: Vec::new(),
             accesses: Vec::new(),
         };
         exec.set_state(start);
@@ -103,20 +154,11 @@ impl Executor {
 
     /// Replace every register.
     pub fn set_state(&mut self, cpu: &Cpu) {
-        let vcpu = self.cpu.vcpu_mut();
-        let r = vcpu.user_regs_mut();
-        for (n, slot) in gprs(r).into_iter().enumerate() {
-            *slot = cpu.lanes[n];
-        }
-        r.rip = cpu.pc;
-        r.xmm.as_flattened_mut().copy_from_slice(xmm(cpu));
-        vcpu.set_user_rflags(cpu.rflags());
-        vcpu.set_fs_base(cpu.reg(Reg::FS_BASE));
-        vcpu.set_gs_base(cpu.reg(Reg::GS_BASE));
+        self.guest.set_state(cpu);
     }
 
     pub fn pc(&self) -> u64 {
-        self.cpu.pc()
+        self.guest.pc()
     }
 
     /// Data accesses of the last step, in order.
@@ -126,7 +168,7 @@ impl Executor {
     }
 
     pub fn state(&self) -> Cpu {
-        state(&self.cpu)
+        self.guest.state()
     }
 
     /// Copy guest memory, whatever its protection.
@@ -191,87 +233,26 @@ impl Session<'_> {
     /// Execute one instruction and return its data accesses in order.
     pub fn step(&mut self) -> Result<&[Access], ExecError> {
         let exec = &mut *self.exec;
-        let pc = exec.cpu.pc();
+        let pc = exec.guest.pc();
         exec.accesses.clear();
-        exec.records.clear();
         // Some of RAX's arithmetic overflows for unusual operands, and in a
         // build with overflow checks that is a panic.
-        let exit = catch_unwind(AssertUnwindSafe(|| exec.cpu.step()));
-        let exit = exit.map_err(|_| ExecError::Panicked { pc })?;
-        exec.cpu.vcpu_mut().drain_mem_records(&mut exec.records);
-        match exit {
-            X86Exit::Yield => {}
-            other => {
-                return Err(ExecError::Stopped {
-                    pc,
-                    why: format!("{other:x?}"),
-                });
-            }
-        }
+        let step = catch_unwind(AssertUnwindSafe(|| exec.guest.step(pc)));
+        step.map_err(|_| ExecError::Panicked { pc })??;
         exec.clock
             .advance_retired(1)
             .expect("the clock counts instructions");
-        for r in &exec.records {
-            let write = match r.access {
-                MemAccess::Exec => continue,
-                MemAccess::Read => false,
-                MemAccess::Write => true,
-            };
-            // The record holds only the low eight bytes of a wider access.
-            if r.size > 8 {
-                return Err(ExecError::WideAccess {
-                    addr: r.addr,
-                    size: r.size,
-                });
-            }
-            exec.accesses.push(Access {
-                write,
-                size: r.size,
-                addr: r.addr,
-                value: r.value,
-            });
-        }
+        exec.guest.report(&mut exec.accesses)?;
+
         Ok(&exec.accesses)
     }
-}
-
-/// The registers of a thread, as far as [`Cpu`] has them.
-pub(crate) fn state(thread: &X86UserCpu) -> Cpu {
-    let vcpu = thread.vcpu();
-    let r = vcpu.user_regs();
-    let mut cpu = Cpu {
-        pc: r.rip,
-        ..Cpu::default()
-    };
-    cpu.lanes[..16].copy_from_slice(&[
-        r.rax, r.rcx, r.rdx, r.rbx, r.rsp, r.rbp, r.rsi, r.rdi, r.r8, r.r9, r.r10, r.r11, r.r12,
-        r.r13, r.r14, r.r15,
-    ]);
-    cpu.lanes[16..48].copy_from_slice(r.xmm.as_flattened());
-    cpu.set(Reg::FS_BASE, vcpu.fs_base());
-    cpu.set(Reg::GS_BASE, vcpu.gs_base());
-    cpu.set_rflags(vcpu.user_rflags());
-    cpu
-}
-
-/// General registers in the order of [`Reg`].
-fn gprs(r: &mut Registers) -> [&mut u64; 16] {
-    [
-        &mut r.rax, &mut r.rcx, &mut r.rdx, &mut r.rbx, &mut r.rsp, &mut r.rbp, &mut r.rsi,
-        &mut r.rdi, &mut r.r8, &mut r.r9, &mut r.r10, &mut r.r11, &mut r.r12, &mut r.r13,
-        &mut r.r14, &mut r.r15,
-    ]
-}
-
-fn xmm(cpu: &Cpu) -> &[u64] {
-    &cpu.lanes[16..48]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mem::Prot;
-    use crate::micro::Flag;
+    use crate::micro::{Flag, Reg};
 
     const CODE: u64 = 0x40_0000;
     const DATA: u64 = 0x60_0000;

@@ -14,26 +14,39 @@
 //! time it has used, or sets a timeout. Those are the host's and differ each
 //! time.
 //!
-//! `Trap` stops a thread with debug register 0 of the processor that RAX
-//! emulates, and takes back the SIGTRAP that follows. So a thread arrives when
-//! the instruction at the address would be next: its last system call has
+//! A computer without Linux has no libraries for the guest. There a program
+//! has to be linked statically.
+//!
+//! `Trap` stops a thread with the first debug register of the processor that
+//! RAX emulates, and takes back the SIGTRAP that follows. So a thread arrives
+//! when the instruction at the address would be next: its last system call has
 //! returned, no signal is left to deliver, and the page can be executed. The
 //! guest cannot notice, because a closed guest has no ptrace to look at the
 //! register with. Two things are missed. Only the threads of the program itself
 //! have the register, so an address that a forked child reaches is not
-//! captured there. And as on a real processor it does not stop a thread that
-//! comes from an IRET that sets RF, or from an instruction that loads SS.
+//! captured there. And as on a real processor it does not stop an x86 thread
+//! that comes from an IRET that sets RF, or from an instruction that loads SS.
+//!
+//! RAX's AArch64 processor does not put what it executes on the clock, so
+//! `Meter` does that after each turn. The counter of such a guest stands still
+//! during a turn. What a forked child executes cannot be seen from here: each
+//! turn of one is counted as if it had been as long as a turn can be.
 
 use crate::cpu::Cpu;
-use crate::exec::state;
-use crate::mem::{Image, PAGE, Prot};
+use crate::exec::{aarch64, x86};
+use crate::mem::{Image, Isa, PAGE, Prot};
+use crate::micro::Family;
+use goblin::elf::header::{EM_AARCH64, EM_X86_64, ET_EXEC};
+use rax::arm::{AArch64Cpu, ArmCpu};
 use rax::cpu::{CpuState, VCpu};
 use rax::timing::{ClockMode, TimingContext};
 use rax::user::console::{CapturedConsole, Console, OutputStream};
+use rax::user::cpu::x86_64::X86UserCpu;
 use rax::user::linux::arch::GuestCpu;
 use rax::user::linux::loader::ImageFile;
 use rax::user::linux::process::Thread;
 use rax::user::linux::signal::SIGTRAP;
+use rax::user::linux::signal::code::TRAP_HWBKPT;
 use rax::user::linux::signal::deliver::recalc_sigpending;
 use rax::user::linux::signal::frame::FaultState;
 use rax::user::linux::{ExitStatus, LinuxConfig, LinuxProcess, RunStatus};
@@ -58,6 +71,8 @@ pub enum CaptureError {
     Limit,
     #[error("the address is not reached after {0:.1?} of waiting")]
     Blocked(Duration),
+    #[error("the program does not end after {0:.1?} of waiting")]
+    Endless(Duration),
     #[error("guest memory: {0}")]
     Memory(String),
 }
@@ -65,14 +80,16 @@ pub enum CaptureError {
 /// A program that is about to execute an address.
 pub struct Capture {
     process: LinuxProcess,
-    clock: Arc<TimingContext>,
+    meter: Meter,
     console: CapturedConsole,
     /// Hash of the original file handed to RAX, before startup.
     pub program_sha256: String,
     pub cpu: Cpu,
     /// Everything that is mapped and can be read.
     pub image: Image,
-    /// How many instructions the program and its children had executed.
+    /// How many instructions the program and its children had executed. For an
+    /// AArch64 program that had children, ended threads or started itself
+    /// again this is an upper bound.
     pub instructions: u64,
 }
 
@@ -139,9 +156,12 @@ impl Capture {
 
         let mut config = LinuxConfig::embedded(path.clone(), argv, Vec::new(), input, CONSOLE)
             .map_err(|e| start(&e))?;
-        config
-            .select_native_runtime(&Files::default())
-            .map_err(|e| start(&e))?;
+
+        if cfg!(target_os = "linux") {
+            config
+                .select_native_runtime(&Files::default())
+                .map_err(|e| start(&e))?;
+        }
 
         let Console::Captured(console) = config.console.clone() else {
             unreachable!("a closed guest has a captured console");
@@ -154,18 +174,27 @@ impl Capture {
             LinuxProcess::spawn(config, ImageFile::new(bytes, path)).map_err(|e| start(&e))?
         };
 
+        let readable = matches!(
+            guest.threads[0].cpu,
+            GuestCpu::X86_64(_) | GuestCpu::Aarch64(_)
+        );
+
+        if !readable {
+            return Err(start(&"it is not for x86-64, i386 or AArch64"));
+        }
+
         let trap = Trap { at };
-        let executed = || clock.retirement_count().expect("a clock that counts");
+        let mut meter = Meter::new(Arc::clone(&clock));
         let mut waited = Duration::ZERO;
         let cpu = loop {
-            let left = limit.saturating_sub(executed());
+            let left = limit.saturating_sub(meter.executed());
 
             if left == 0 {
                 return Err(CaptureError::Limit);
             }
 
             let _clock = clock.enter();
-            let status = match trap.turn(&mut guest, left.min(SLICE)) {
+            let status = match trap.turn(&mut guest, &mut meter, left.min(SLICE)) {
                 ControlFlow::Break(cpu) => break cpu,
                 ControlFlow::Continue(status) => status,
             };
@@ -178,25 +207,21 @@ impl Capture {
 
                     return Err(CaptureError::Ended(format!("{} {text}", end.status)));
                 }
-                RunStatus::Blocked if waited < patience => {
-                    let begun = Instant::now();
-                    std::thread::sleep(POLL);
-                    waited += begun.elapsed();
-                }
+                RunStatus::Blocked if waited < patience => waited += pause(),
                 RunStatus::Blocked => return Err(CaptureError::Blocked(waited)),
                 RunStatus::Cancelled => unreachable!("nothing cancels a turn"),
             }
         };
 
-        let instructions = executed();
+        let instructions = meter.executed();
         trap.set(&mut guest, false);
         guest.state.config.slice_insns = SLICE;
-        let image = image(guest.space())?;
+        let image = image(guest.space(), cpu.family)?;
 
         Ok(Capture {
             program_sha256,
             process: guest,
-            clock,
+            meter,
             console,
             cpu,
             image,
@@ -204,15 +229,116 @@ impl Capture {
         })
     }
 
-    /// Let the program run to its end.
+    /// Let the program run to its end. An AArch64 program may wait for a
+    /// minute in all until then.
     pub fn finish(mut self) -> Result<End, CaptureError> {
-        let _clock = self.clock.enter();
-        let status = self.process.run();
+        let clock = Arc::clone(&self.meter.clock);
+        let _clock = clock.enter();
+        let status = match self.cpu.family {
+            Family::X86 => self.process.run(),
+            Family::Aarch64 => self.meter.run_to_end(&mut self.process, PATIENCE)?,
+        };
+
         end(&status, &self.console)
     }
 }
 
-/// Stops a thread that is about to execute an address, with debug register 0.
+/// Give what the guest waits for a little time. The result says how much.
+fn pause() -> Duration {
+    let begun = Instant::now();
+    std::thread::sleep(POLL);
+
+    begun.elapsed()
+}
+
+/// Keeps the clock of the guest, which tells how much it has executed.
+struct Meter {
+    clock: Arc<TimingContext>,
+    /// The program has had a child, which may take turns that nothing in the
+    /// program itself shows.
+    forked: bool,
+}
+
+impl Meter {
+    fn new(clock: Arc<TimingContext>) -> Meter {
+        Meter {
+            clock,
+            forked: false,
+        }
+    }
+
+    fn executed(&self) -> u64 {
+        self.clock.retirement_count().expect("a clock that counts")
+    }
+
+    /// Give the guest one turn. The clock then has what it executed.
+    fn turn(&mut self, guest: &mut LinuxProcess) -> RunStatus {
+        let before = counts(guest);
+        let status = guest.run_slice(1, &AtomicBool::new(false));
+        self.forked |= !guest.state.children.list.is_empty();
+
+        // RAX's x86 processor has advanced the clock itself.
+        if before.is_empty() || status == RunStatus::Blocked {
+            return status;
+        }
+
+        let after = counts(guest);
+        let executed = self.progress(&before, &after).unwrap_or(SLICE);
+        self.clock
+            .advance_retired(executed)
+            .expect("a clock that counts");
+
+        status
+    }
+
+    /// What the threads of the program have executed between two counts. There
+    /// is no answer if a thread has ended or has begun another program, or if
+    /// the turn may have been a child's.
+    fn progress(&self, before: &[(i32, u64)], after: &[(i32, u64)]) -> Option<u64> {
+        let mut executed = 0;
+
+        for (tid, count) in before {
+            let (_, now) = after.iter().find(|(other, _)| other == tid)?;
+            executed += now.checked_sub(*count)?;
+        }
+
+        let elsewhere = self.forked && executed == 0;
+
+        (!elsewhere).then_some(executed)
+    }
+
+    /// Let an AArch64 program run to its end, turn by turn for the clock.
+    fn run_to_end(
+        &mut self,
+        guest: &mut LinuxProcess,
+        patience: Duration,
+    ) -> Result<ExitStatus, CaptureError> {
+        let mut waited = Duration::ZERO;
+
+        loop {
+            match self.turn(guest) {
+                RunStatus::Complete(status) => return Ok(status),
+                RunStatus::BudgetExhausted => {}
+                RunStatus::Blocked if waited < patience => waited += pause(),
+                RunStatus::Blocked => return Err(CaptureError::Endless(waited)),
+                RunStatus::Cancelled => unreachable!("nothing cancels a turn"),
+            }
+        }
+    }
+}
+
+/// How many instructions each AArch64 thread has executed, by its number.
+fn counts(guest: &LinuxProcess) -> Vec<(i32, u64)> {
+    let count = |thread: &Thread| match &thread.cpu {
+        GuestCpu::Aarch64(cpu) => Some((thread.tid, cpu.core().instruction_count())),
+        _ => None,
+    };
+
+    guest.threads.iter().filter_map(count).collect()
+}
+
+/// Stops a thread that is about to execute an address, with debug register 0
+/// of an x86 processor or breakpoint register 0 of an AArch64 one.
 struct Trap {
     at: u64,
 }
@@ -230,6 +356,10 @@ struct Before {
 /// not stop a thread that has it. The next instruction clears it.
 const RESUME: u64 = 1 << 16;
 
+/// The control register of an AArch64 breakpoint that is on, for all four
+/// bytes of an instruction of a program (E, PMC = EL0 and BAS).
+const BREAKPOINT: u64 = 0x1e5;
+
 /// SIGTRAP in a set of signals.
 const TRAP: u64 = 1 << (SIGTRAP - 1);
 
@@ -238,30 +368,55 @@ impl Trap {
     /// a program that execve starts do not have it yet.
     fn set(&self, guest: &mut LinuxProcess, on: bool) {
         for thread in &mut guest.threads {
-            let GuestCpu::X86_64(cpu) = &mut thread.cpu else {
-                continue;
-            };
-            let vcpu = cpu.vcpu_mut();
-            // The return from the handler of a fault sets RF.
-            if on && vcpu.user_regs().rip == self.at {
-                vcpu.set_user_rflags(vcpu.user_rflags() & !RESUME);
+            match &mut thread.cpu {
+                GuestCpu::X86_64(cpu) => self.set_x86(cpu, on),
+                GuestCpu::Aarch64(cpu) => self.set_aarch64(cpu.core_mut(), on),
+                _ => {}
             }
-            let Ok(CpuState::X86_64(mut state)) = vcpu.get_state() else {
-                unreachable!("an x86-64 processor has such a state");
-            };
-            let want = (self.at, state.sregs.dr7 & !1 | u64::from(on));
-            if (state.sregs.dr0, state.sregs.dr7) != want {
-                (state.sregs.dr0, state.sregs.dr7) = want;
-                let state = CpuState::X86_64(state);
-                vcpu.set_state(&state).expect("its own state");
-            }
+        }
+    }
+
+    fn set_x86(&self, cpu: &mut X86UserCpu, on: bool) {
+        let vcpu = cpu.vcpu_mut();
+        // The return from the handler of a fault sets RF.
+        if on && vcpu.user_regs().rip == self.at {
+            vcpu.set_user_rflags(vcpu.user_rflags() & !RESUME);
+        }
+        let Ok(CpuState::X86_64(mut state)) = vcpu.get_state() else {
+            unreachable!("an x86-64 processor has such a state");
+        };
+        let want = (self.at, state.sregs.dr7 & !1 | u64::from(on));
+        if (state.sregs.dr0, state.sregs.dr7) != want {
+            (state.sregs.dr0, state.sregs.dr7) = want;
+            let state = CpuState::X86_64(state);
+            vcpu.set_state(&state).expect("its own state");
+        }
+    }
+
+    fn set_aarch64(&self, core: &mut AArch64Cpu, on: bool) {
+        // No instruction is between two multiples of four, and the register
+        // would stop a thread at the one before the address.
+        let on = on && self.at.is_multiple_of(4);
+        let mut registers = core.user_debug_registers();
+        let value = &mut registers.breakpoint_value[0];
+        let control = &mut registers.breakpoint_control[0];
+        let want = (self.at, if on { BREAKPOINT } else { 0 });
+
+        if (*value, *control) != want {
+            (*value, *control) = want;
+            core.set_user_debug_registers(registers);
         }
     }
 
     /// Give the guest one turn, which ends with a system call or after `slice`
     /// instructions. If a thread arrives, the result breaks with its registers,
     /// and nothing is left of the stop.
-    fn turn(&self, guest: &mut LinuxProcess, slice: u64) -> ControlFlow<Cpu, RunStatus> {
+    fn turn(
+        &self,
+        guest: &mut LinuxProcess,
+        meter: &mut Meter,
+        slice: u64,
+    ) -> ControlFlow<Cpu, RunStatus> {
         // Only a system call changes the protection, and it ends the turn.
         // Without permission to execute, the program has a fault to come.
         let area = guest.space().vma_at(self.at);
@@ -277,19 +432,17 @@ impl Trap {
 
         let before: Vec<Before> = guest.threads.iter().map(Before::new).collect();
         let action = guest.state.sigactions[SIGTRAP as usize - 1];
-        let status = guest.run_slice(1, &AtomicBool::new(false));
-        let stopped = guest.threads.iter_mut().find(|t| on && self.stopped(t));
-        let Some(thread) = stopped else {
+        let status = meter.turn(guest);
+        // A new thread has not run yet.
+        let stopped = guest.threads.iter_mut().find_map(|thread| {
+            let was = before.iter().find(|b| b.tid == thread.tid)?;
+
+            (on && self.stopped(thread, was)).then_some((thread, was))
+        });
+        let Some((thread, was)) = stopped else {
             return ControlFlow::Continue(status);
         };
-        let GuestCpu::X86_64(cpu) = &mut thread.cpu else {
-            unreachable!("it was stopped by its debug register");
-        };
-        let flags = cpu.vcpu().user_rflags() & !RESUME;
-        cpu.vcpu_mut().set_user_rflags(flags);
-        let found = state(cpu);
-        let was = before.iter().find(|b| b.tid == thread.tid);
-        let was = was.expect("a new thread has not run yet");
+        let found = registers(&mut thread.cpu);
         thread.fault = was.fault;
         thread.sigmask |= was.sigmask & TRAP;
         if !was.pending {
@@ -300,18 +453,61 @@ impl Trap {
         ControlFlow::Break(found)
     }
 
-    /// Whether the debug register has stopped the thread in the last turn. The
-    /// SIGTRAP of a single step has the same number, but does not set RF. The
-    /// return from a handler can set RF, but sends no SIGTRAP.
-    fn stopped(&self, thread: &Thread) -> bool {
+    /// Whether the debug register has stopped the thread in the last turn.
+    ///
+    /// On x86 the SIGTRAP of a single step has the same number, but does not
+    /// set RF. The return from a handler can set RF, but sends no SIGTRAP.
+    fn stopped(&self, thread: &Thread, was: &Before) -> bool {
         const DEBUG: u64 = 1;
-        let GuestCpu::X86_64(cpu) = &thread.cpu else {
+
+        if thread.cpu.pc() != self.at || !thread.pending.contains(SIGTRAP) {
             return false;
-        };
-        cpu.pc() == self.at
-            && cpu.vcpu().user_rflags() & RESUME != 0
-            && thread.fault.trap_nr == DEBUG
-            && thread.pending.contains(SIGTRAP)
+        }
+
+        match &thread.cpu {
+            GuestCpu::X86_64(cpu) => {
+                cpu.vcpu().user_rflags() & RESUME != 0 && thread.fault.trap_nr == DEBUG
+            }
+            GuestCpu::Aarch64(_) => hit_breakpoint(thread, was),
+            _ => false,
+        }
+    }
+}
+
+/// Whether the SIGTRAP that waits for an AArch64 thread is that of the
+/// breakpoint and not one that the program has sent itself. After a system
+/// call it is the program's, whatever the program has written into it.
+///
+/// If one of the program's own was waiting, blocked, there is no second one,
+/// and the breakpoint only unblocks it. The return from a handler could do so
+/// too. Then the program would be at the address and about to be killed, and is
+/// captured there.
+fn hit_breakpoint(thread: &Thread, was: &Before) -> bool {
+    if thread.syscall.is_some() {
+        return false;
+    }
+
+    if was.pending {
+        return was.sigmask & TRAP != 0 && thread.sigmask & TRAP == 0;
+    }
+
+    thread
+        .pending
+        .records()
+        .any(|info| info.signo == SIGTRAP && info.code == TRAP_HWBKPT)
+}
+
+/// The registers of a thread that was stopped, without a trace of the stop.
+fn registers(cpu: &mut GuestCpu) -> Cpu {
+    match cpu {
+        GuestCpu::X86_64(cpu) => {
+            let flags = cpu.vcpu().user_rflags() & !RESUME;
+            cpu.vcpu_mut().set_user_rflags(flags);
+
+            x86::state(cpu)
+        }
+        GuestCpu::Aarch64(cpu) => aarch64::state(cpu.core()),
+        _ => unreachable!("it was stopped by its debug register"),
     }
 }
 
@@ -326,8 +522,11 @@ impl Before {
     }
 }
 
-fn image(space: &AddressSpace) -> Result<Image, CaptureError> {
-    let mut image = Image::new();
+fn image(space: &AddressSpace, family: Family) -> Result<Image, CaptureError> {
+    let mut image = match family {
+        Family::X86 => Image::new(),
+        Family::Aarch64 => Image::for_isa(Isa::Aarch64),
+    };
     let mut page = [0; PAGE];
     for area in space.vma_snapshot() {
         if !area.perms.intersects(Perms::READ | Perms::EXEC) {
@@ -429,7 +628,11 @@ pub fn to_elf(image: &Image, entry: u64) -> Vec<u8> {
     let eight = |file: &mut Vec<u8>, values: &[u64]| {
         file.extend(values.iter().flat_map(|v| v.to_le_bytes()));
     };
-    two(&mut file, &[2, 62]); // an executable for x86-64
+    let machine = match image.isa().family() {
+        Family::X86 => EM_X86_64,
+        Family::Aarch64 => EM_AARCH64,
+    };
+    two(&mut file, &[ET_EXEC, machine]);
     four(&mut file, &[1]);
     eight(&mut file, &[entry, HEADER as u64, 0]);
     four(&mut file, &[0]);
@@ -452,6 +655,9 @@ pub fn to_elf(image: &Image, entry: u64) -> Vec<u8> {
     }
     file
 }
+
+#[cfg(test)]
+mod aarch64_tests;
 
 #[cfg(test)]
 mod tests {
@@ -501,8 +707,22 @@ mod tests {
         assert!(matches!(capture, Err(CaptureError::Io(..))));
     }
 
+    /// RAX can also run programs for processors that devirt has no state for.
+    #[test]
+    fn a_program_for_another_processor_is_refused() {
+        const EM_RISCV: u8 = 243;
+        let mut image = Image::new();
+        image.map_zero(ENTRY, PAGE as u64, Prot::CODE);
+        let mut file = to_elf(&image, ENTRY);
+        file[18] = EM_RISCV;
+
+        let capture = Capture::from_bytes(Path::new("other"), file, Vec::new(), ENTRY, SLICE);
+
+        assert!(matches!(capture, Err(CaptureError::Start(_))));
+    }
+
     /// Where the first instruction of every program below is.
-    const ENTRY: u64 = 0x40_0000;
+    pub(super) const ENTRY: u64 = 0x40_0000;
 
     /// Capture a program that consists of pieces of code at addresses. All its
     /// memory can be read, written and executed.
@@ -520,7 +740,17 @@ mod tests {
         at: u64,
         patience: Duration,
     ) -> Result<Capture, CaptureError> {
-        let mut image = Image::new();
+        capture_in(Isa::X86_64, name, code, at, patience)
+    }
+
+    pub(super) fn capture_in<Code: AsRef<[u8]>>(
+        isa: Isa,
+        name: &str,
+        code: &[(u64, Code)],
+        at: u64,
+        patience: Duration,
+    ) -> Result<Capture, CaptureError> {
+        let mut image = Image::for_isa(isa);
         let all = Prot {
             write: true,
             exec: true,

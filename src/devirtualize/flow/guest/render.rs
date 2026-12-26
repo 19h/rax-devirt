@@ -109,7 +109,8 @@ impl GuestGraph {
     /// A complete label listing of the observed basic blocks, in order of
     /// first execution. Counts refer to traversals of an edge by the seed.
     pub fn listing(&self) -> String {
-        let mut out = String::from("# Observed x86 control flow for the seed only\n");
+        let processor = self.family.name();
+        let mut out = format!("# Observed {processor} control flow for the seed only\n");
         let start = self.start;
         let stop = self.stop;
         writeln!(out, "entry {start:#x}").unwrap();

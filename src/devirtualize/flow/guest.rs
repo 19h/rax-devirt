@@ -1,10 +1,11 @@
-//! Observed x86 control flow for a concrete seed. Every edge records a
+//! Observed guest control flow for a concrete seed. Every edge records a
 //! transition that actually ran. An unseen target says nothing about reachability.
 
 mod record;
 mod render;
 
 use crate::devirtualize::{Error, Options, Recovery, recover_with};
+use crate::micro::Family;
 use crate::{Fixture, ReplayError, ReplayOptions, replay};
 use record::Recorder;
 use serde::Serialize;
@@ -13,10 +14,17 @@ use serde::Serialize;
 /// index in order of first execution. An empty region has no blocks.
 #[derive(Debug, Serialize)]
 pub struct GuestGraph {
+    /// Reports name it unless it is x86.
+    #[serde(rename = "architecture", skip_serializing_if = "is_x86")]
+    pub family: Family,
     pub start: u64,
     pub stop: u64,
     pub instructions: u64,
     pub blocks: Vec<BasicBlock>,
+}
+
+fn is_x86(family: &Family) -> bool {
+    *family == Family::X86
 }
 
 /// A maximal single-entry run of consecutive instructions. A new branch
@@ -27,7 +35,7 @@ pub struct BasicBlock {
     pub last_pc: u64,
     pub instructions: usize,
     pub visits: u64,
-    /// x86 flag predicate at the last instruction when available.
+    /// Flag predicate at the last instruction when available.
     pub predicate: Option<String>,
     pub exits: Vec<Transition>,
 }
@@ -106,6 +114,7 @@ pub fn observe(fixture: &Fixture, limit: u64) -> Result<GuestGraph, ReplayError>
 impl Recorder {
     fn graph(self, fixture: &Fixture, instructions: u64) -> GuestGraph {
         GuestGraph {
+            family: fixture.cpu.family,
             start: fixture.manifest.start,
             stop: fixture.manifest.stop,
             instructions,

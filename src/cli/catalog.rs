@@ -4,6 +4,7 @@ use super::Error;
 use super::args::Inputs;
 use super::changes::Changes;
 use devirt::fixture::{Fixture, Manifest, Place};
+use devirt::micro::Family;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -95,15 +96,36 @@ impl Inputs {
             .map(|p| describe(p, &mut std::iter::empty()))
             .collect();
         let elf = path.parent().unwrap_or(Path::new(".")).join(&m.elf);
-        Ok(json!({
+        let mut report = json!({
             "fixture": m.name, "about": m.about.trim(), "manifest": path.to_string_lossy(),
             "elf": elf.to_string_lossy(), "sha256": m.sha256,
             "start": format!("{:#x}", m.start), "stop": format!("{:#x}", m.stop),
             "inputs": inputs, "outputs": outputs,
             "patches": patches(m),
             "maps": maps(m),
-        }))
+        });
+        name_architecture(&mut report, fixture.cpu.family);
+
+        Ok(report)
     }
+}
+
+/// Say which processor a report is about, unless it is x86.
+fn name_architecture(report: &mut Value, family: Family) {
+    if family != Family::X86 {
+        report["architecture"] = json!(family);
+    }
+}
+
+/// Add the flags of a state, and its processor unless that is x86.
+pub(super) fn describe_flags(report: &mut Value, family: Family, flags: u64) {
+    let name = match family {
+        Family::X86 => "rflags",
+        Family::Aarch64 => "nzcv",
+    };
+
+    name_architecture(report, family);
+    report[name] = json!(format!("{flags:#x}"));
 }
 
 pub(super) fn patches(manifest: &Manifest) -> Vec<Value> {

@@ -1,17 +1,18 @@
 # devirt
 
-Recover a reusable program from an x86 region and check its outputs against
-RAX. Give `devirt run` an image and a description of the region, or use an
-existing manifest. The captured checkout below ships with its input and image.
+Recover a reusable program from an x86 or AArch64 region and check its outputs
+against RAX. Give `devirt run` an image and a description of the region, or use
+an existing manifest. The captured checkout below ships with its input and image.
 
 [One command](#recover-a-program-in-one-command) · [Control flow](#read-the-control-flow) · [Commands](#commands) · [Rust API](#rust-api) · [Integration](#integration) · [Design](DESIGN.md)
 
 ## First run
 
-Build in this directory on x86-64 Linux. You need the adjacent [RAX checkout](../rax/README.md)
-at `2fb910cee326b180f34e2a981c46cd85bb6a9bd9`, Rust 1.95 or later, a C++20
-compiler, CMake 3.26 or later and Python 3 for the vendored Z3 build.
-The [Cargo configuration](.cargo/config.toml) targets x86-64-v3.
+Build in this directory on x86-64 Linux or on macOS with Apple silicon. You
+need the adjacent [RAX checkout](../rax4/README.md) at
+`1999684dc1b2b586182e299fc46a5f9a8d252c01`, Rust 1.95 or later, a C++20
+compiler, CMake 3.26 or later and Python 3 for the vendored Z3 build. On Linux
+the [Cargo configuration](.cargo/config.toml) targets x86-64-v3.
 
 ```sh
 env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo build --locked --profile fast
@@ -61,7 +62,7 @@ Use the **same command** with one of these output options.
 | `--flow` | Just the pseudocode, suitable for reading or piping |
 | `--cfg` | The recovered control-flow graph in Graphviz DOT. Pipe it to `dot -Tsvg` for an SVG |
 | `--trace` | Follow the seed line by line with actual values. Use `--trace=N` to change the 4,096-step display limit |
-| `--guest-cfg` | Graphviz DOT for the actual x86 blocks and edges visited by the seed |
+| `--guest-cfg` | Graphviz DOT for the actual guest blocks and edges visited by the seed |
 | `--format html` | A self-contained report with code, an interactive graph, checked traces and a guest block explorer |
 | `--source` | A standalone Rust module. Redirect stdout to a `.rs` file |
 | `--source --language js` | A standalone ES module. Redirect stdout to a `.mjs` file |
@@ -93,7 +94,7 @@ loop counts. The slider follows the displayed trace in either direction.
 The report keeps up to 4,096 steps per run, sharing a 65,536-step limit
 across runs. Counts and output checks include the entire execution.
 
-**Guest blocks** follows the x86 execution of the seed. Search for a
+**Guest blocks** follows the guest's execution of the seed. Search for a
 block or address, filter to control guard sites and follow predecessors
 and successors. Each edge carries its observed count. A missing edge may
 run on another input. This graph can include interpreter dispatch, calls
@@ -120,24 +121,27 @@ devirt run "$image" --start "$entry" --stop "$stop" \
   -s left=5 -s right=8 --check left=11,right=4 --format text
 ```
 
-- Load a fixed-address x86-64 ELF, i386 PE32 or x86-64 PE32+ at its preferred
-  base, or flat x86-64 code with `--raw-base ADDRESS`.
+- Load a fixed-address ELF for x86-64 or AArch64, a PE32 for i386, a PE32+ for
+  x86-64 or ARM64, or an arm64 Mach-O at its preferred base. For flat code give
+  `--raw-base ADDRESS`, and `--arch aarch64` if it is not for x86-64.
   The PE loader maps sections and headers. Supply
   any required process state yourself. Windows startup and imports are outside
   this loader's scope.
 - Use `-` as the target to pipe image bytes directly to `run` with `--start`
   or `--layout`. Close the input stream after sending the image. This works
-  for flat bytes, ELF, both PE formats and Linux ELF startup.
+  for flat bytes, every image format and Linux ELF startup.
 - Use `NAME=REG[:BYTES]`, `NAME=REG+REG[:BYTES]` for copies of one input, or
   `NAME=@ADDRESS[:BYTES]` for memory. The CLI accepts `eax` through `edi` as
-  four-byte locations, including `esp` and `ebp`. Other locations default to
+  four-byte locations, including `esp` and `ebp`, and also `w0` through `w30`.
+  Other locations default to
   eight **bytes**. In a manifest use the full lane name and size, such as
   `reg = ["rax"]` and `size = 4` for EAX. Copies must agree in the declared
   low bytes after applying `-s`. Large memory places
   split into little-endian words named by byte offset, such as `buffer[8]`.
 - `--map ADDRESS:BYTES` adds zeroed data pages. `--data ADDRESS=NUMBER[:BYTES]`
-  initializes mapped bytes. Use `--register NAME=VALUE` and `--rflags VALUE`
-  for direct starts. These changes apply in memory only.
+  initializes mapped bytes. Use `--register NAME=VALUE` and `--rflags VALUE`,
+  or `--nzcv VALUE` on AArch64, for direct starts. These changes apply in memory
+  only.
 - `--layout FIXTURE` supplies only the boundaries and input/output declarations
   from a TOML file. The target supplies its own bytes. Use `--capture` to run a
   Linux ELF in RAX until the entry, optionally with `--stdin FILE`. When the
@@ -165,6 +169,49 @@ expects at entry. The loader leaves uninitialized sections zero-filled and
 does not run Windows startup, resolve imports or initialize TLS. The i386
 lifter rejects 16-bit addressing. The interpreter checks each translated
 instruction on the executed path.
+
+### Reading an AArch64 region
+
+All commands work on AArch64. The image says which processor it is for. The
+included [example program](fixtures/aarch64-quote.s) is a static Linux ELF that
+prices an order with a small bytecode interpreter. It is stored as
+[hexadecimal text](fixtures/aarch64-quote.hex). These commands restore it and
+recover the calculation behind the interpreter. The order is 12 items at 1999
+cents for a member.
+
+```sh
+xxd -r -p fixtures/aarch64-quote.hex > quote
+printf '\014\0\0\0\0\0\0\0\317\7\0\0\0\0\0\0\1\0\0\0\0\0\0\0' |
+  devirt run quote --start 0x401350 --stop 0x401354 --capture --stdin - \
+    --input quantity=@0x4025f0 --input price=@0x4025f8 --input member=@0x402600 \
+    --output total=@0x402610 \
+    --case quantity=3 --case member=0 --case quantity=3,member=0 \
+    --check quantity=40,price=250 --format text
+```
+
+The total is 22069. Large orders get five percent off, members three, and
+members with a large order eight. The interpreter needs 428 instructions for
+this order.
+
+- **Registers** are `x0` to `x30`, `sp`, `tpidr_el0`, and `v0.0` to `v31.1` for
+  the low and high halves of the SIMD registers. On the command line `w0` to
+  `w30` have four bytes, and `fp` and `lr` are other names of `x29` and `x30`.
+  `fpcr` and `fpsr` can be set for the start but are neither inputs nor outputs.
+- **Flags** are set with `--nzcv`, or with `nzcv` in a manifest in place of
+  `rflags`. N, Z, C and V are bits 31 to 28. Reports for AArch64 have
+  `"architecture": "aarch64"` and `nzcv`. Those for x86 are as before.
+- **Instructions** that translate are those on integers: general registers,
+  loads and stores, the atomics of ARMv8.1, and SIMD. Floating-point
+  arithmetic, cryptography, LDXR and STXR, SVE and most system registers are
+  refused with an error that names the instruction. See the
+  [known limits](DESIGN.md#known-limits).
+- **Mach-O** files are loaded thin or from a universal file. Current Apple
+  linkers encode pointers as chained fixups, which are refused. Link with
+  `-Wl,-no_fixup_chains`. Files for `arm64e`, encrypted ones and object files
+  are refused too.
+- **Captures** run statically linked programs on every host. A program that
+  needs a dynamic loader also needs the libraries for its processor, so it needs
+  a Linux host that has them.
 
 ### Coverage and verification
 
@@ -342,6 +389,7 @@ listing indexes that route's code. Select the first route whose guards
 hold, then assign its results in parallel. `EvalError` distinguishes malformed
 inputs, uncovered paths, missing table entries and exhausted budgets.
 `Fixture::from_bytes` and `Fixture::from_flat` accept in-memory images.
+`Fixture::from_flat_in` also takes the instruction set of flat code.
 For Linux startup, [`Capture::from_bytes`](src/capture.rs) accepts the
 guest executable name, ELF bytes, guest stdin, entry address and startup
 instruction limit. It returns the registers and memory at the entry.
@@ -422,7 +470,7 @@ from the recovered evaluator. The independent replays check final outputs.
 
 ### Linking the recovery library
 
-For a project next to `devirt/` and `rax/`, put these entries in the
+For a project next to `devirt/` and `rax4/`, put these entries in the
 **downstream workspace root**. Cargo reads dependency patches from the root.
 Adjust the paths to suit your layout.
 
@@ -431,8 +479,7 @@ Adjust the paths to suit your layout.
 devirt = { path = "../devirt" }
 
 [patch.crates-io]
-linux-loader = { git = "https://github.com/19h/linux-loader", rev = "f745b555942c4e840a784bca61e6f3976d101960" }
-vm-memory = { path = "../rax/vendor/vm-memory" }
+vm-memory = { path = "../rax4/vendor/vm-memory" }
 ```
 
 Use the same [target configuration](.cargo/config.toml) in the client
