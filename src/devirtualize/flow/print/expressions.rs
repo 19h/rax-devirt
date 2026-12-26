@@ -2,6 +2,8 @@
 //! comparisons and sufficient parentheses to preserve evaluation order.
 
 use super::super::{BinOp, Expression, Slot, TerOp, UnOp, Values};
+use crate::decimal;
+use crate::float::Calculation;
 use crate::word::mask;
 
 const OR: u8 = 1;
@@ -143,9 +145,63 @@ impl Values {
             Expression::Lookup { address, bytes } => {
                 format!("load{}({})", bytes * 8, self.text(address))
             }
+            Expression::Sign {
+                key,
+                data,
+                modifier,
+            } => {
+                let data = self.text(data);
+                let modifier = self.text(modifier);
+
+                format!("hash_{key}({data}, {modifier})")
+            }
+            Expression::Float { what, operands } => {
+                let name = decimal::name(what);
+                let operands = self.float_operands(what, operands);
+
+                format!("{name}({operands})")
+            }
+            Expression::Raised { what, operands } => {
+                let name = decimal::name(what);
+                let operands = self.float_operands(what, operands);
+
+                format!("flags_{name}({operands})")
+            }
+            Expression::Polynomial {
+                op,
+                width,
+                operands,
+            } => {
+                let name = op.name();
+                let [left, right] = operands.map(|operand| self.text(operand));
+
+                match op.is_product() {
+                    true => format!("{name}{width}({left}, {right})"),
+                    false => format!("{name}({left})"),
+                }
+            }
         };
 
         (text, ATOM)
+    }
+
+    /// The operands of a floating-point operation. Finite numbers are decimal.
+    fn float_operands(&self, what: Calculation, operands: [Slot; 3]) -> String {
+        let mut written = Vec::new();
+
+        for (n, operand) in operands.into_iter().take(what.operands()).enumerate() {
+            let format = decimal::operand_format(what, n);
+            let text = match (format, self.literal(operand)) {
+                (Some(format), Some(bits)) if decimal::is_finite(format, bits) => {
+                    decimal::text(format, bits)
+                }
+                _ => self.text(operand),
+            };
+
+            written.push(text);
+        }
+
+        written.join(", ")
     }
 
     fn negative(&self, input: Slot) -> (String, u8) {

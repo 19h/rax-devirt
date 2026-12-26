@@ -1018,6 +1018,49 @@ fn less_or_equal_is_one_comparison_whatever_is_compared() {
 }
 
 /// Whole programs: the reference, evaluation, folding and z3 agree.
+/// Bits below the lowest and above the highest one of a product are 0, and no
+/// others are claimed to be.
+#[test]
+fn known_bits_of_products_without_carries() {
+    let mut g = Graph::new(Arc::new(NoRom));
+    let (x, y) = (g.input("x", 64), g.input("y", 64));
+    let mut seed = 11;
+
+    // The width, and for each factor the lowest bit and the number of bits.
+    for (w, first, second) in [
+        (64, [0, 64], [0, 64]),
+        (64, [3, 20], [7, 30]),
+        (64, [40, 24], [40, 20]),
+        (32, [8, 8], [20, 12]),
+        (8, [0, 1], [5, 3]),
+    ] {
+        let mut factor = |input, [low, bits]: [u8; 2]| {
+            let field = g.extract(input, 0, bits);
+            let wide = g.zext(field, w);
+            let count = g.constant(w, low.into());
+
+            g.bin(BinOp::Shl, wide, count)
+        };
+        let (a, b) = (factor(x, first), factor(y, second));
+        let products = [
+            PolynomialOp::CarrylessProduct,
+            PolynomialOp::CarrylessProductHigh,
+        ]
+        .map(|op| g.polynomial(op, a, b));
+        let mut ones = [0; 2];
+
+        for _ in 0..1000 {
+            let inputs = [next(&mut seed), next(&mut seed)];
+            let values = g.eval(&products, &inputs).unwrap();
+            ones = [ones[0] | values[0], ones[1] | values[1]];
+        }
+
+        let known = products.map(|product| g.known(product));
+        assert_eq!(known.map(|k| k.zeros), ones.map(|ones| mask(w) & !ones));
+        assert_eq!(known.map(|k| k.ones), [0; 2], "{w} {first:?} {second:?}");
+    }
+}
+
 #[test]
 fn folding_evaluation_and_z3_agree() {
     let threads = 12;

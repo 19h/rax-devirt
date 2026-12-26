@@ -2,7 +2,7 @@
 //! checks that each complete range is mapped and untouched at the load.
 
 use super::Error;
-use crate::term::Rom;
+use crate::term::{Keys, Rom};
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -52,13 +52,19 @@ impl Ranges {
             tables.insert(start, data);
         }
 
-        Ok(Tables { tables })
+        Ok(Tables {
+            tables,
+            keys: rom.keys(),
+        })
     }
 }
 
+/// What a program looks up besides its inputs.
 #[derive(Default)]
 pub(super) struct Tables {
     pub tables: BTreeMap<u64, Vec<u8>>,
+    /// Every key of the guest, used or not.
+    pub keys: Keys,
 }
 
 impl Tables {

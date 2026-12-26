@@ -483,7 +483,7 @@ fn assignment(
             Place::Reg { reg, lo } => word::extract(cpu.reg(reg), lo, leaf.w),
         }),
         LeafKind::External { step, what } => {
-            after(step).map_or(old, |cpu| cpu.reg(what.register()) & word::mask(32))
+            after(step).map_or(old, |cpu| cpu.reg(what.register()) & word::mask(leaf.w))
         }
         LeafKind::Fresh(_) => unreachable!("only analyses make these"),
     };

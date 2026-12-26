@@ -8,6 +8,8 @@
 //! reusable [`devirtualize::Program`]. Use [`replay()`] for one checked run,
 //! [`lockstep::Lockstep`] for per-instruction access, [`model::recover`] for a
 //! model of a loop, or [`formula::Formula`] to check a path on other inputs.
+//! [`capture::Capture`] runs a Linux or macOS program to the start of a region,
+//! for code that the program unpacks first.
 //!
 //! ```
 //! use devirt::{Fixture, ReplayOptions, replay};
@@ -30,12 +32,15 @@ pub use replay::{ReplayError, ReplayOptions, ReplayReport, replay};
 
 pub mod capture;
 pub mod cpu;
+pub mod decimal;
 pub mod detect;
 pub mod devirtualize;
 pub mod divide;
+pub mod environment;
 pub mod exec;
 pub mod explore;
 pub mod fixture;
+pub mod float;
 pub mod formula;
 pub mod general;
 pub mod lift;
@@ -45,10 +50,12 @@ pub mod machine;
 pub mod mem;
 pub mod micro;
 pub mod model;
+pub mod polynomial;
 pub mod replay;
 pub mod rules;
 pub mod segment;
 pub mod show;
+pub mod signature;
 pub mod slice;
 pub mod smt;
 pub mod summary;

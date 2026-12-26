@@ -9,6 +9,7 @@ fn word(name: &str) -> Word {
     Word {
         name: name.into(),
         width: 64,
+        format: None,
         min: 0,
         max: u64::MAX,
     }

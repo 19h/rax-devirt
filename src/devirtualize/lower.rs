@@ -29,6 +29,7 @@ impl Program {
     pub(super) fn from_model(fixture: &Fixture, model: &Model, limit: u64) -> Result<Self, Error> {
         let mut program = Self::empty(fixture, limit);
         let mut ranges = Ranges::default();
+        program.tables.keys = model.graph.keys().clone();
 
         for origin in [Origin::Start, Origin::Head] {
             let paths = model.paths(origin);
@@ -131,6 +132,7 @@ impl Program {
         };
         let route = lowering.compile(conditions, outputs)?;
 
+        self.tables.keys = graph.keys().clone();
         self.blocks.push(Block {
             parameters: self.inputs.iter().map(|word| word.name.clone()).collect(),
             routes: vec![route],
@@ -328,6 +330,28 @@ impl Lowering<'_> {
                     bytes: size,
                 }
             }
+            Node::Sign {
+                key,
+                data,
+                modifier,
+            } => Expression::Sign {
+                key,
+                data: slot(data),
+                modifier: slot(modifier),
+            },
+            Node::Float { what, a, b, c } => Expression::Float {
+                what,
+                operands: [slot(a), slot(b), slot(c)],
+            },
+            Node::Raised { what, a, b, c } => Expression::Raised {
+                what,
+                operands: [slot(a), slot(b), slot(c)],
+            },
+            Node::Polynomial { op, w, a, b } => Expression::Polynomial {
+                op,
+                width: w,
+                operands: [slot(a), slot(b)],
+            },
             Node::Zext { .. } => unreachable!("zero extension aliases its source"),
         };
 

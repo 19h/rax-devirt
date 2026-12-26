@@ -971,29 +971,289 @@ fn options_have_to_fit_the_processor() {
     assert_eq!(report["setup"]["rflags"], "0x2");
 }
 
+/// Run AArch64 code without a file format. It stops at its last instruction.
+fn arm(code: &[u32], args: &[&str]) -> Output {
+    let stop = ADDRESS + 4 * (code.len() as u64 - 1);
+    let flat = ["--raw-base", "0x18000", "--arch", "aarch64"];
+
+    image(&words(code), stop, &[&flat, args].concat())
+}
+
+/// A register or a place in memory can hold a floating-point number. JSON has
+/// its bits, and text has both.
+#[test]
+fn floating_point_numbers_are_read_and_written() {
+    let code = [
+        0xfd40_0021, // ldr d1, [x1]
+        0x1e61_0800, // fmul d0, d0, d1
+        0x1e62_4002, // fcvt s2, d0
+        0x1e63_c003, // fcvt h3, d0
+        0xd503_201f, // nop
+    ];
+    let args = [
+        "--map",
+        "0x58000:4096",
+        "--register",
+        "x1=0x58010",
+        "--data",
+        "0x58010=1.25:f64",
+        "--input",
+        "price=d0",
+        "--output",
+        "total=d0",
+        "--output",
+        "narrow=s2",
+        "--output",
+        "half=h3",
+        "--check",
+        "price=-0.1",
+        "--check",
+        "price=0x4004000000000000",
+    ];
+    let result = arm(&code, &[&args[..], &["--set", "price=2.5"]].concat());
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let outputs = |total: f64, half: u16| {
+        let narrow = (total as f32).to_bits();
+
+        json!([total.to_bits(), narrow, half])
+    };
+    let seed: Vec<_> = (0..3)
+        .map(|n| report["outputs"][n]["value"].clone())
+        .collect();
+
+    assert_eq!(json!(seed), outputs(3.125, 0x4240));
+    assert_eq!(report["checks"][0]["outputs"], outputs(-0.125, 0xb000));
+    assert_eq!(report["checks"][1]["outputs"], outputs(3.125, 0x4240));
+
+    for (n, (bits, format)) in [(64, "f64"), (32, "f32"), (16, "f16")].iter().enumerate() {
+        assert_eq!(report["outputs"][n]["bits"], *bits);
+        assert_eq!(report["outputs"][n]["format"], *format);
+    }
+
+    let text_args = ["--set", "price=2.5", "--format", "text"];
+    let result = arm(&code, &[&args[..], &text_args].concat());
+    let text = String::from_utf8(result.stdout).unwrap();
+
+    for part in [
+        "total = f64_mul(price, 1.25)",
+        &format!("{} = 3.125", 3.125f64.to_bits()),
+        &format!("{} = 3.125", 3.125f32.to_bits()),
+        "16960 = 3.125",
+        &format!("price = {} = -0.1", (-0.1f64).to_bits()),
+    ] {
+        assert!(text.contains(part), "no {part:?} in {text}");
+    }
+}
+
+/// A number with a point needs a place that holds a floating-point number.
+#[test]
+fn a_floating_point_number_needs_a_place_for_one() {
+    let code = [
+        0x1e61_0800, // fmul d0, d0, d1
+        0xd503_201f, // nop
+    ];
+    let args = [
+        "--input", "price=d0", "--input", "count=x0", "--output", "y=d0",
+    ];
+    let result = |more: &[&str]| arm(&code, &[&args, more].concat());
+
+    for more in [
+        ["--set", "price=1.5q"],
+        ["--set", "price=nan"],
+        ["--data", "0x58010=1.25"],
+        ["--data", "0x58010=1.25:8"],
+        ["--output", "z=s0:8"],
+        ["--output", "z=d0:f80"],
+    ] {
+        assert_eq!(result(&more).status.code(), Some(2), "{more:?}");
+    }
+
+    let result = result(&["--set", "count=1.5"]);
+    let error = String::from_utf8(result.stderr).unwrap();
+
+    assert_eq!(result.status.code(), Some(1));
+    assert!(error.contains("\"count\" is an integer"), "{error}");
+}
+
+/// The same instructions round as FPCR says, and FPSR has the exceptions.
+#[test]
+fn rounding_and_exceptions_are_part_of_the_state() {
+    const INEXACT: u64 = 1 << 4;
+    let code = [
+        0x1e61_1800, // fdiv d0, d0, d1
+        0xd53b_4420, // mrs x0, fpsr
+        0xd503_201f, // nop
+    ];
+    let args = [
+        "--input",
+        "a=d0",
+        "--input",
+        "b=d1",
+        "--output",
+        "ratio=d0",
+        "--output",
+        "status=x0",
+        "--set",
+        "a=1.0",
+        "--set",
+        "b=3.0",
+        "--check",
+        "b=4.0",
+    ];
+    let third = (1.0f64 / 3.0).to_bits();
+
+    for (control, ratio) in [("0x0", third), ("0x400000", third + 1), ("0x800000", third)] {
+        let register = format!("fpcr={control}");
+        let result = arm(&code, &[&args[..], &["--register", &register]].concat());
+
+        assert!(result.status.success(), "{result:?}");
+        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+        let exact = json!([0.25f64.to_bits(), 0]);
+
+        assert_eq!(report["outputs"][0]["value"], ratio, "{control}");
+        assert_eq!(report["outputs"][1]["value"], INEXACT, "{control}");
+        assert_eq!(report["checks"][0]["outputs"], exact, "{control}");
+        assert_eq!(report["coverage"], "all_words", "{control}");
+    }
+}
+
+/// The exceptions of every turn go to FPSR. As nobody reads it, the loop is
+/// about the numbers only.
+#[test]
+fn a_loop_with_floating_point_is_recovered() {
+    let code = [
+        0x9100_0408, // add x8, x0, #1
+        0x1e6e_1001, // fmov d1, #1.0
+        0x1e61_0801, // fmul d1, d0, d1
+        0xd100_0508, // sub x8, x8, #1
+        0xf100_051f, // cmp x8, #1
+        0x54ff_ffac, // b.gt fmul
+        0x4ea1_1c20, // mov v0.16b, v1.16b
+        0xd503_201f, // nop
+    ];
+    let args = [
+        "--input",
+        "base=d0",
+        "--input",
+        "count=x0",
+        "--output",
+        "result=d0",
+        "--set",
+        "base=1.5",
+        "--set",
+        "count=3",
+        "--check",
+        "base=0.1,count=300",
+    ];
+    let result = arm(&code, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let power = (0..300).fold(1.0, |power, _| 0.1f64 * power);
+    let code = report["flow"]["code"].as_str().unwrap();
+
+    assert_eq!(report["coverage"], "all_words");
+    assert_eq!(report["outputs"][0]["value"], 3.375f64.to_bits());
+    assert_eq!(report["checks"][0]["outputs"], json!([power.to_bits()]));
+    assert!(code.contains("while "), "{code}");
+    assert!(code.contains("= f64_mul(base, "), "{code}");
+}
+
+/// The first round of the example in FIPS 197, appendix B, whose key is added
+/// already.
+#[test]
+fn a_round_of_aes_is_shown_by_name() {
+    let code = [
+        0x4e28_4820, // aese v0.16b, v1.16b
+        0x4e28_6800, // aesmc v0.16b, v0.16b
+        0xd503_201f, // nop
+    ];
+    let args = [
+        "--input",
+        "low=v0.0",
+        "--input",
+        "high=v0.1",
+        "--output",
+        "low=v0.0",
+        "--output",
+        "high=v0.1",
+        "--set",
+        "low=0x2be2f4a0bee33d19",
+        "--set",
+        "high=0x0848f8e92a8dc69a",
+    ];
+    let result = arm(&code, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let code = report["flow"]["code"].as_str().unwrap();
+
+    assert_eq!(report["coverage"], "all_words");
+    assert_eq!(report["outputs"][0]["value"], 0x9a19_cbe0_e581_6604_u64);
+    assert_eq!(report["outputs"][1]["value"], 0x4c26_0628_7ad3_f848_u64);
+    assert_eq!(code.matches("aes_mix(aes_substitute(").count(), 4, "{code}");
+}
+
+/// A sum that does not fit is the nearest number that does, and FPSR says so.
+#[test]
+fn saturation_is_part_of_the_state() {
+    const SATURATED: u64 = 1 << 27;
+    let code = [
+        0x5ea1_0c00, // sqadd s0, s0, s1
+        0xd53b_4420, // mrs x0, fpsr
+        0xd503_201f, // nop
+    ];
+    let args = [
+        "--input",
+        "a=v0.0",
+        "--input",
+        "b=v1.0",
+        "--output",
+        "sum=v0.0",
+        "--output",
+        "status=x0",
+        "--set",
+        "a=0x7ffffff0",
+        "--set",
+        "b=15",
+        "--check",
+        "b=16",
+        "--check",
+        "a=0x80000000,b=0xffffffff",
+    ];
+    let result = arm(&code, &args);
+
+    assert!(result.status.success(), "{result:?}");
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+
+    assert_eq!(report["coverage"], "all_words");
+    assert_eq!(report["outputs"][0]["value"], 0x7fff_ffff);
+    assert_eq!(report["outputs"][1]["value"], 0);
+    assert_eq!(
+        report["checks"][0]["outputs"],
+        json!([0x7fff_ffff, SATURATED])
+    );
+    assert_eq!(
+        report["checks"][1]["outputs"],
+        json!([0x8000_0000_u64, SATURATED])
+    );
+}
+
 /// Instructions that are not modelled stop the run and are named.
 #[test]
 fn unsupported_aarch64_instructions_are_refused() {
-    let args = [
-        "--raw-base",
-        "0x18000",
-        "--arch",
-        "aarch64",
-        "--output",
-        "y=x0",
-    ];
-
     for instruction in [
-        0x1e61_2800, // fadd d0, d0, d1
-        0x4e28_4820, // aese v0.16b, v1.16b
-        0x885f_7c20, // ldxr w0, [x1]
-        0xd53b_e040, // mrs x0, cntvct_el0
-        0xd65f_0bff, // retaa
+        0x0420_0000, // add z0.b, z0.b, z0.b
+        0xcec0_8400, // sm4e v0.4s, v0.4s
+        0x9adf_1000, // irg x0, x0
+        0x9ac2_3020, // pacga x0, x1, x2, without a key
+        0xd503_205f, // wfe
         0xd400_0001, // svc #0
         0x0000_0000, // udf #0
     ] {
-        let code = words(&[instruction, 0xd503_201f]);
-        let result = image(&code, ADDRESS + 4, &args);
+        let result = arm(&[instruction, 0xd503_201f], &["--output", "y=x0"]);
         let error = String::from_utf8(result.stderr).unwrap();
 
         assert_eq!(result.status.code(), Some(1), "{instruction:08x}");

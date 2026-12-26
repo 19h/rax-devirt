@@ -2,7 +2,10 @@
 //! state in parallel. No guest registers, executor or solver survive lowering.
 
 use super::tables::Tables;
+use crate::environment::{Key, KeyName};
 use crate::fixture::Word;
+use crate::float::Calculation;
+use crate::polynomial::{self, PolynomialOp};
 use crate::word::{self, BinOp, TerOp, UnOp};
 use std::collections::BTreeMap;
 
@@ -124,6 +127,32 @@ pub enum Expression {
         address: Slot,
         bytes: u8,
     },
+    /// The hash that a pointer signature is made of, under one of
+    /// [`Program::keys`]. See [`crate::signature::hash`].
+    Sign {
+        key: KeyName,
+        data: Slot,
+        modifier: Slot,
+    },
+    /// The word that a floating-point operation computes. An operand that it
+    /// does not use is the same as the first. See [`crate::float::value`].
+    Float {
+        what: Calculation,
+        operands: [Slot; 3],
+    },
+    /// The exceptions that the same operation notes. See
+    /// [`crate::float::raised`].
+    Raised {
+        what: Calculation,
+        operands: [Slot; 3],
+    },
+    /// Arithmetic without carries, or a step of AES. An operation on one word
+    /// has it as both operands. See [`crate::polynomial::value`].
+    Polynomial {
+        op: PolynomialOp,
+        width: u8,
+        operands: [Slot; 2],
+    },
 }
 
 /// A failed evaluation never returns partially computed outputs.
@@ -194,6 +223,42 @@ impl Program {
             .tables
             .iter()
             .map(|(&address, bytes)| (address, bytes.as_slice()))
+    }
+
+    /// The keys that the computation signs or authenticates pointers with.
+    pub fn keys(&self) -> BTreeMap<KeyName, Key> {
+        let routes = self.blocks.iter().flat_map(|block| &block.routes);
+        let mut used = BTreeMap::new();
+
+        for expression in routes.flat_map(|route| &route.code) {
+            if let Expression::Sign { key, .. } = expression {
+                used.insert(*key, self.tables.keys[key]);
+            }
+        }
+
+        used
+    }
+
+    /// Whether the computation has a floating-point operation.
+    pub(super) fn uses_floats(&self) -> bool {
+        self.has(|expression| {
+            matches!(
+                expression,
+                Expression::Float { .. } | Expression::Raised { .. }
+            )
+        })
+    }
+
+    /// Whether the computation has an operation of [`crate::polynomial`].
+    pub(super) fn uses_polynomials(&self) -> bool {
+        self.has(|expression| matches!(expression, Expression::Polynomial { .. }))
+    }
+
+    fn has(&self, wanted: impl Fn(&Expression) -> bool) -> bool {
+        let routes = self.blocks.iter().flat_map(|block| &block.routes);
+        let mut code = routes.flat_map(|route| &route.code);
+
+        code.any(wanted)
     }
 
     /// Count live operations, tables, guards and transfers.
@@ -353,6 +418,15 @@ impl Expression {
             | Self::Lookup { address: input, .. } => ([input, 0, 0], 1),
             Self::Binary(_, _, left, right) => ([left, right, 0], 2),
             Self::Concat { high, low, .. } => ([high, low, 0], 2),
+            Self::Sign { data, modifier, .. } => ([data, modifier, 0], 2),
+            Self::Float { what, operands } | Self::Raised { what, operands } => {
+                (operands, what.operands())
+            }
+            Self::Polynomial { op, operands, .. } => {
+                let [left, right] = operands;
+
+                ([left, right, 0], op.operands())
+            }
             Self::Ternary(_, _, first, second, third) => ([first, second, third], 3),
         };
 
@@ -387,6 +461,22 @@ impl Expression {
                 tables
                     .read(address, bytes)
                     .ok_or(EvalError::Table { address, bytes })?
+            }
+            Self::Sign {
+                key,
+                data,
+                modifier,
+            } => tables.keys[&key].hash(at(data), at(modifier)),
+            Self::Float { what, operands } => what.value(operands.map(at)),
+            Self::Raised { what, operands } => what.raised(operands.map(at)).into(),
+            Self::Polynomial {
+                op,
+                width,
+                operands,
+            } => {
+                let [left, right] = operands.map(at);
+
+                polynomial::value(op, width, left, right)
             }
         };
 

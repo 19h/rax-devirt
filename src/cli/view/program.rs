@@ -1,7 +1,7 @@
 //! Keep the checked seed separate from editable inputs and from the
 //! differences observed on extra runs. Large reports stay usable in a TTY.
 
-use super::{Preset, Seed, View, count, display, items, memory_setup};
+use super::{Preset, Seed, View, count, display, items, memory_setup, number};
 use serde_json::Value;
 
 pub(super) fn build(view: &mut View, report: &Value, full: bool) {
@@ -206,7 +206,7 @@ fn observations(view: &mut View, report: &Value) {
             [
                 display(&word["name"]),
                 display(&word["bits"]),
-                display(&word["value"]),
+                number(&word["value"], &word["format"]),
             ]
         }),
     );
@@ -263,7 +263,7 @@ fn observations(view: &mut View, report: &Value) {
             [
                 display(&word["name"]),
                 display(&word["bits"]),
-                display(&word["value"]),
+                number(&word["value"], &word["format"]),
                 format!("{lower}..={upper}"),
             ]
         }),
@@ -276,7 +276,7 @@ fn differences(schema: &Value, observed: &Value, compact: bool) -> String {
         .filter(|(word, value)| word["value"] != **value)
         .map(|(word, value)| {
             let name = display(&word["name"]);
-            let value = display(value);
+            let value = number(value, &word["format"]);
 
             format!("{name} = {value}")
         })

@@ -1,30 +1,38 @@
-//! RAX's AArch64 interpreter, set up as Linux sets up a processor for a program.
+//! RAX's AArch64 interpreter, set up as an operating system sets up a processor
+//! for a program.
 //!
 //! RAX's own user-mode thread reports no data accesses and takes its counter
 //! from the host. This drives the core below it directly. The memory of the
 //! core is RAX's view of the address space with a record of every load and
-//! store around it.
+//! store around it. The counter advances by one tick for each instruction.
 //!
-//! The processor has ARMv8.2 with the dot products, and without pointer
-//! authentication and branch target identification. The hints of those
-//! extensions are no-operations on it.
+//! The processor has what every Mac with an Apple processor has, and the
+//! operations on matrices and `bfloat16` of later ones. It has no branch target
+//! identification, whose hints are no-operations on it. The [`Environment`]
+//! decides which pointers are signed and which addresses are allowed.
 
 use super::{Access, ExecError};
 use crate::cpu::Cpu;
+use crate::environment::{Environment, Key, KeyName};
 use crate::micro::{Family, Reg};
+use crate::word::mask;
+use rax::arm::aarch64::pauth::{PauthKey, PauthKeys};
 use rax::arm::{
-    AArch64Config, AArch64Cpu, Aarch64SysRegEncoding, ArmCpu, ArmFeatures, ArmMemory, CpuExit,
+    AArch64Config, AArch64Cpu, ArmCpu, ArmError, ArmFeatures, ArmMemory, ArmVersion, CpuExit,
     MemResult, MemoryError, MmioHandler,
 };
 use rax::memory::atomic_ram::RamAtomicOp;
 use rax::user::cpu::aarch64::UserArmMemory;
 use rax::user::mm::AddressSpace;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-const SCTLR_EL1: Aarch64SysRegEncoding = Aarch64SysRegEncoding::new(3, 0, 1, 0, 0);
-/// SA0: an access through a misaligned stack pointer faults, as under Linux.
+/// SA0 of SCTLR_EL1: an access through a misaligned stack pointer faults.
 const CHECK_STACK_ALIGNMENT: u64 = 1 << 4;
+
+/// The bit of PSTATE, and of the register DIT, that is DIT.
+const DIT_BIT: u64 = 1 << 24;
 
 /// What the core did with memory during one instruction.
 #[derive(Debug, Default)]
@@ -32,6 +40,8 @@ struct Log {
     /// The last instruction word that was fetched.
     word: u32,
     accesses: Vec<Access>,
+    /// [`Reg::EXCLUSIVE`].
+    mark: u64,
 }
 
 /// The two owners are the core and the [`Guest`] around it. They take turns, so
@@ -42,32 +52,126 @@ fn open(log: &SharedLog) -> MutexGuard<'_, Log> {
     log.lock().expect("nothing panics while it writes the log")
 }
 
+/// The processor described at the top.
+fn processor() -> AArch64Config {
+    let features = ArmFeatures::armv8_4_base()
+        | ArmFeatures::RCPC
+        | ArmFeatures::SB
+        | ArmFeatures::FRINTTS
+        | ArmFeatures::BF16
+        | ArmFeatures::I8MM
+        | ArmFeatures::CRYPTO_AES
+        | ArmFeatures::CRYPTO_SHA1
+        | ArmFeatures::CRYPTO_SHA256
+        | ArmFeatures::CRYPTO_SHA512
+        | ArmFeatures::CRYPTO_SHA3;
+
+    AArch64Config {
+        version: ArmVersion::V8_5A,
+        features,
+        gic_config: None,
+        ..AArch64Config::v8_2()
+    }
+}
+
+/// The bits of SCTLR_EL1 that put keys to use. A key that is off changes no
+/// pointer. PACGA has no such bit.
+const SWITCHES: [(KeyName, u64); 4] = [
+    (KeyName::Ia, 1 << 31),
+    (KeyName::Ib, 1 << 30),
+    (KeyName::Da, 1 << 27),
+    (KeyName::Db, 1 << 13),
+];
+
+/// The keys that a thread of a running program signs with.
+pub(crate) fn keys(core: &AArch64Cpu) -> BTreeMap<KeyName, Key> {
+    let PauthKeys { ia, ib, da, db, ga } = core.pauth_keys();
+    let values = [
+        (KeyName::Ia, ia),
+        (KeyName::Ib, ib),
+        (KeyName::Da, da),
+        (KeyName::Db, db),
+        (KeyName::Ga, ga),
+    ];
+    let controls = core.pauth_controls().sctlr[1];
+    let is_off = |name| {
+        SWITCHES
+            .iter()
+            .any(|&(other, switch)| other == name && controls & switch == 0)
+    };
+
+    values
+        .into_iter()
+        .filter(|&(name, _)| !is_off(name))
+        .map(|(name, PauthKey { hi, lo })| (name, Key { high: hi, low: lo }))
+        .collect()
+}
+
+/// Apply what an operating system decides before it starts a program.
+fn configure(core: &mut AArch64Cpu, environment: &Environment) -> Result<(), ArmError> {
+    let key = |name| {
+        let Key { high, low } = environment.key(name).unwrap_or_default();
+
+        PauthKey { hi: high, lo: low }
+    };
+    core.set_pauth_keys(PauthKeys {
+        ia: key(KeyName::Ia),
+        ib: key(KeyName::Ib),
+        da: key(KeyName::Da),
+        db: key(KeyName::Db),
+        ga: key(KeyName::Ga),
+    });
+
+    let mut controls = core.pauth_controls();
+    controls.sctlr[1] |= CHECK_STACK_ALIGNMENT;
+
+    for (name, enable) in SWITCHES {
+        if environment.keys.contains_key(&name) {
+            controls.sctlr[1] |= enable;
+        }
+    }
+
+    // No level above traps the use of a key.
+    controls.hcr_el2 |= 1 << 40 | 1 << 41;
+    controls.scr_el3 |= 1 << 16 | 1 << 17;
+    core.set_pauth_controls(controls)?;
+
+    // The upper byte of the address of an instruction always counts.
+    let ignores_top_byte = environment.ignores_top_byte;
+    core.set_el0_top_byte_ignore(ignores_top_byte, ignores_top_byte);
+    core.set_counter_frequency(environment.counter_frequency);
+
+    Ok(())
+}
+
 /// A thread that runs AArch64 instructions.
 pub(super) struct Guest {
     core: AArch64Cpu,
     log: SharedLog,
+    /// Instructions executed, which the system counter shows.
+    steps: u64,
 }
 
 impl Guest {
-    pub(super) fn new(space: &AddressSpace) -> Result<Guest, ExecError> {
+    pub(super) fn new(space: &AddressSpace, environment: &Environment) -> Result<Guest, ExecError> {
         let log = SharedLog::default();
         let memory = Recorder {
             memory: UserArmMemory::new(space.clone()),
             log: log.clone(),
+            atomics_within_16_bytes: environment.atomics_within_16_bytes,
         };
-        let mut config = AArch64Config {
-            gic_config: None,
-            ..AArch64Config::v8_2()
-        };
-        config.features.insert(ArmFeatures::DOTPROD);
-        let mut core = AArch64Cpu::new(config, Box::new(memory));
+        let mut core = AArch64Cpu::new(processor(), Box::new(memory));
 
-        // Only a privileged level can write the control register.
-        core.write_sysreg(SCTLR_EL1, CHECK_STACK_ALIGNMENT)
-            .map_err(|e| ExecError::Memory(format!("no stack alignment check: {e}")))?;
+        // Only a privileged level can write the control registers.
+        configure(&mut core, environment)
+            .map_err(|e| ExecError::Memory(format!("RAX refused the environment: {e}")))?;
         core.enter_el0();
 
-        Ok(Guest { core, log })
+        Ok(Guest {
+            core,
+            log,
+            steps: 0,
+        })
     }
 
     pub(super) fn pc(&self) -> u64 {
@@ -86,19 +190,31 @@ impl Guest {
         }
         core.set_current_sp(cpu.reg(Reg::SP));
         core.set_tpidr_el0(cpu.reg(Reg::TPIDR_EL0));
+        core.set_tpidrro_el0(cpu.reg(Reg::TPIDRRO_EL0));
         core.set_fpcr_value(cpu.reg(Reg::FPCR) as u32);
         core.set_fpsr_value(cpu.reg(Reg::FPSR) as u32);
+
+        let others = core.el0_spsr() & !DIT_BIT;
+        let stays = core.set_el0_spsr(others | cpu.reg(Reg::DIT) & DIT_BIT);
+        assert!(stays, "the core runs a program");
+
         core.set_nzcv_bits((cpu.nzcv() >> 28) as u8);
         core.set_pc(cpu.pc);
+        open(&self.log).mark = cpu.reg(Reg::EXCLUSIVE);
     }
 
     pub(super) fn state(&self) -> Cpu {
-        state(&self.core)
+        let mut cpu = state(&self.core);
+        cpu.set(Reg::EXCLUSIVE, open(&self.log).mark);
+
+        cpu
     }
 
     /// Execute the instruction at `pc`, which is where the core is.
     pub(super) fn step(&mut self, pc: u64) -> Result<(), ExecError> {
         open(&self.log).accesses.clear();
+        self.core.set_generic_counter(self.steps);
+        self.steps += 1;
 
         let why = match self.core.step_user_pauth(false) {
             Ok(CpuExit::Continue) => return Ok(()),
@@ -136,21 +252,69 @@ fn is_vector_transfer(word: u32) -> bool {
     word >> 25 & 0b111 == 0b110
 }
 
-/// What has to divide the address of an access by the instruction `word`.
-///
-/// Before ARMv8.4 an atomic or ordered access has to be aligned to its size.
-/// RAX does not check that for one that crosses a page.
-fn required_alignment(word: u32) -> u64 {
-    let class = word >> 24 & 0b11_1111;
-    let is_exclusive_or_ordered = class == 0b00_1000;
-    let is_ordered_unscaled = class == 0b01_1001 && word & 0x0020_0c00 == 0;
-    let is_atomic_operation = class == 0b11_1000 && word & 0x0020_0c00 == 0x0020_0000;
+/// How the address of an access has to be aligned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Alignment {
+    Any,
+    /// To its size, which is this many bytes.
+    Natural(u64),
+    /// The same, or if the [`Environment`] allows it, so that these bytes are
+    /// within 16 bytes that are aligned.
+    Atomic(u64),
+}
 
-    if is_exclusive_or_ordered || is_ordered_unscaled || is_atomic_operation {
-        return 1 << (word >> 30);
+impl Alignment {
+    /// What the instruction `word` needs. RAX does not check all of it.
+    fn of(word: u32) -> Alignment {
+        let class = word >> 24 & 0b11_1111;
+        let bytes = 1 << (word >> 30);
+        let bit = |n: u32| word >> n & 1 == 1;
+        let (is_not_exclusive, is_pair) = (bit(23), bit(21));
+
+        let is_ordered_unscaled = class == 0b01_1001 && word & 0x0020_0c00 == 0;
+        let is_atomic_operation = class == 0b11_1000 && word & 0x0020_0c00 == 0x0020_0000;
+
+        if is_ordered_unscaled || is_atomic_operation {
+            return Alignment::Atomic(bytes);
+        }
+
+        if class != 0b00_1000 {
+            return Alignment::Any;
+        }
+
+        let is_compare_and_swap = is_pair && !bit(31);
+
+        if is_not_exclusive {
+            Alignment::Atomic(bytes)
+        } else if is_compare_and_swap {
+            // Bit 30 alone is the size of each half.
+            Alignment::Atomic(8 << (word >> 30))
+        } else if is_pair {
+            Alignment::Natural(2 * bytes)
+        } else {
+            Alignment::Natural(bytes)
+        }
     }
 
-    1
+    /// The error of an instruction that accesses `addr`.
+    fn check(self, addr: u64, atomics_within_16_bytes: bool) -> MemResult<()> {
+        let (bytes, is_atomic) = match self {
+            Alignment::Any => return Ok(()),
+            Alignment::Natural(bytes) => (bytes, false),
+            Alignment::Atomic(bytes) => (bytes, true),
+        };
+        let is_within_16_bytes = addr % 16 + bytes <= 16;
+        let is_multiple = addr.is_multiple_of(bytes);
+
+        if is_multiple || is_atomic && atomics_within_16_bytes && is_within_16_bytes {
+            return Ok(());
+        }
+
+        Err(MemoryError::Alignment {
+            addr,
+            required: bytes as usize,
+        })
+    }
 }
 
 /// Make one access of up to eight neighbouring bytes at a time.
@@ -203,7 +367,8 @@ pub(crate) fn chunk(left: usize) -> usize {
         .unwrap_or(1)
 }
 
-/// The registers of a thread, as far as [`Cpu`] has them.
+/// The registers of a thread, as far as [`Cpu`] has them. No address is marked
+/// for an exclusive store, because a thread that is stopped loses its mark.
 pub(crate) fn state(core: &AArch64Cpu) -> Cpu {
     let mut cpu = Cpu::new(Family::Aarch64);
     cpu.pc = core.get_pc();
@@ -218,11 +383,18 @@ pub(crate) fn state(core: &AArch64Cpu) -> Cpu {
     }
     cpu.set(Reg::SP, core.current_sp());
     cpu.set(Reg::TPIDR_EL0, core.tpidr_el0());
+    cpu.set(Reg::TPIDRRO_EL0, core.tpidrro_el0());
     cpu.set(Reg::FPCR, u64::from(core.fpcr_value()));
     cpu.set(Reg::FPSR, u64::from(core.fpsr_value()));
+    cpu.set(Reg::DIT, core.el0_spsr() & DIT_BIT);
     cpu.set_nzcv(u64::from(core.nzcv_bits()) << 28);
 
     cpu
+}
+
+/// What [`Reg::EXCLUSIVE`] holds after an exclusive load of `bytes` bytes.
+fn mark_of(addr: u64, bytes: usize) -> u64 {
+    (bytes as u64) << 56 | addr & mask(56)
 }
 
 /// The memory of a process with a record of what an instruction did to it.
@@ -230,6 +402,7 @@ pub(crate) fn state(core: &AArch64Cpu) -> Cpu {
 struct Recorder {
     memory: UserArmMemory,
     log: SharedLog,
+    atomics_within_16_bytes: bool,
 }
 
 impl Recorder {
@@ -248,28 +421,58 @@ impl Recorder {
 
     /// Fail if the instruction must not access this address.
     fn check_alignment(&self, addr: u64) -> MemResult<()> {
-        let required = required_alignment(open(&self.log).word);
+        let word = open(&self.log).word;
 
-        if !addr.is_multiple_of(required) {
-            return Err(MemoryError::Alignment {
-                addr,
-                required: required as usize,
-            });
+        Alignment::of(word).check(addr, self.atomics_within_16_bytes)
+    }
+
+    /// Read and record, in parts of up to eight bytes.
+    fn load(&self, addr: u64, buf: &mut [u8]) -> MemResult<()> {
+        for (n, part) in (0..).zip(buf.chunks_mut(8)) {
+            let at = addr.wrapping_add(8 * n);
+            self.memory.read(at, part)?;
+            self.record(false, at, part);
         }
 
         Ok(())
     }
 
-    fn load(&self, addr: u64, width: usize) -> MemResult<u64> {
+    /// Write and record, in parts of up to eight bytes.
+    fn store(&mut self, addr: u64, data: &[u8]) -> MemResult<()> {
+        for (n, part) in (0..).zip(data.chunks(8)) {
+            let at = addr.wrapping_add(8 * n);
+            self.memory.write(at, part)?;
+            self.record(true, at, part);
+        }
+
+        Ok(())
+    }
+
+    fn load_word(&self, addr: u64, width: usize) -> MemResult<u64> {
         let mut bytes = [0; 8];
-        self.read(addr, &mut bytes[..width])?;
+        self.check_alignment(addr)?;
+        self.load(addr, &mut bytes[..width])?;
 
         Ok(u64::from_le_bytes(bytes))
     }
 
-    fn store(&mut self, addr: u64, width: usize, value: u64) -> MemResult<()> {
-        self.write(addr, &value.to_le_bytes()[..width])
+    fn store_word(&mut self, addr: u64, width: usize, value: u64) -> MemResult<()> {
+        self.check_alignment(addr)?;
+
+        self.store(addr, &value.to_le_bytes()[..width])
     }
+}
+
+/// The two numbers in 8 or 16 bytes.
+fn halves(bytes: &[u8]) -> (u64, u64) {
+    let number = |half: &[u8]| {
+        half.iter()
+            .rev()
+            .fold(0, |number, &byte| number << 8 | u64::from(byte))
+    };
+    let (low, high) = bytes.split_at(bytes.len() / 2);
+
+    (number(low), number(high))
 }
 
 /// There is one thread, so an ordered or atomic access is a plain one with an
@@ -302,7 +505,7 @@ impl ArmMemory for Recorder {
     }
 
     fn atomic_load_le(&self, addr: u64, width: usize, _order: Ordering) -> MemResult<u64> {
-        self.load(addr, width)
+        self.load_word(addr, width)
     }
 
     fn atomic_store_le(
@@ -312,7 +515,7 @@ impl ArmMemory for Recorder {
         value: u64,
         _order: Ordering,
     ) -> MemResult<()> {
-        self.store(addr, width, value)
+        self.store_word(addr, width, value)
     }
 
     fn atomic_rmw_le(
@@ -323,8 +526,8 @@ impl ArmMemory for Recorder {
         operand: u64,
         _order: Ordering,
     ) -> MemResult<u64> {
-        let old = self.load(addr, width)?;
-        self.store(addr, width, op.apply(old, operand, width))?;
+        let old = self.load_word(addr, width)?;
+        self.store_word(addr, width, op.apply(old, operand, width))?;
 
         Ok(old)
     }
@@ -340,23 +543,84 @@ impl ArmMemory for Recorder {
         replacement: u64,
         _order: Ordering,
     ) -> MemResult<(u64, bool)> {
-        let old = self.load(addr, width)?;
-        let same = old == expected & crate::word::mask(8 * width as u8);
-        self.store(addr, width, if same { replacement } else { old })?;
+        let old = self.load_word(addr, width)?;
+        let same = old == expected & mask(8 * width as u8);
+        self.store_word(addr, width, if same { replacement } else { old })?;
 
         Ok((old, same))
     }
 
+    /// Writes when the comparison fails too, like
+    /// [`atomic_cas_le`](ArmMemory::atomic_cas_le).
+    fn atomic_cas_pair_le(
+        &mut self,
+        addr: u64,
+        elsize: usize,
+        expected: (u64, u64),
+        replacement: (u64, u64),
+        _order: Ordering,
+    ) -> MemResult<((u64, u64), bool)> {
+        let used = mask(8 * elsize as u8);
+        let mut bytes = [0; 16];
+        let bytes = &mut bytes[..2 * elsize];
+        self.check_alignment(addr)?;
+        self.load(addr, bytes)?;
+
+        let old = halves(bytes);
+        let same = old == (expected.0 & used, expected.1 & used);
+
+        if same {
+            bytes[..elsize].copy_from_slice(&replacement.0.to_le_bytes()[..elsize]);
+            bytes[elsize..].copy_from_slice(&replacement.1.to_le_bytes()[..elsize]);
+        }
+
+        self.store(addr, bytes)?;
+
+        Ok((old, same))
+    }
+
+    fn read_exclusive(&mut self, addr: u64, size: usize) -> MemResult<Vec<u8>> {
+        let mut bytes = vec![0; size];
+        self.check_alignment(addr)?;
+        self.load(addr, &mut bytes)?;
+        open(&self.log).mark = mark_of(addr, size);
+
+        Ok(bytes)
+    }
+
+    /// Writes what is there already if the address is not marked, like
+    /// [`atomic_cas_le`](ArmMemory::atomic_cas_le). A mark on other bytes is an
+    /// error, because the architecture leaves the outcome open.
+    fn write_exclusive(&mut self, addr: u64, data: &[u8]) -> MemResult<bool> {
+        self.check_alignment(addr)?;
+
+        let mark = open(&self.log).mark;
+        let is_marked = mark == mark_of(addr, data.len());
+
+        if !is_marked && mark != 0 {
+            return Err(MemoryError::ExclusiveFailed { addr });
+        }
+
+        let mut old = vec![0; data.len()];
+        self.load(addr, &mut old)?;
+        self.store(addr, if is_marked { data } else { &old })?;
+        self.clear_exclusive();
+
+        Ok(is_marked)
+    }
+
     fn mark_exclusive(&mut self, addr: u64, size: u8) {
-        self.memory.mark_exclusive(addr, size);
+        open(&self.log).mark = mark_of(addr, usize::from(size));
     }
 
     fn check_exclusive(&mut self, addr: u64, size: u8) -> bool {
-        self.memory.check_exclusive(addr, size)
+        let mark = std::mem::take(&mut open(&self.log).mark);
+
+        mark == mark_of(addr, usize::from(size))
     }
 
     fn clear_exclusive(&mut self) {
-        self.memory.clear_exclusive();
+        open(&self.log).mark = 0;
     }
 
     fn requires_alignment(&self) -> bool {
@@ -412,7 +676,7 @@ mod tests {
     #[test]
     fn every_register_survives_a_round_trip() {
         let (image, mut cpu) = guest(&[]);
-        let control = [Reg::FPCR, Reg::FPSR];
+        let control = [Reg::FPCR, Reg::FPSR, Reg::DIT];
 
         for (n, reg) in Family::Aarch64.registers().enumerate() {
             if !control.contains(&reg) {
@@ -421,6 +685,7 @@ mod tests {
         }
         cpu.set(Reg::FPCR, 0x0040_0000);
         cpu.set(Reg::FPSR, 0x0800_0001);
+        cpu.set(Reg::DIT, DIT_BIT);
         cpu.set_nzcv(0xa000_0000);
 
         let exec = Executor::new(&image, &cpu).unwrap();

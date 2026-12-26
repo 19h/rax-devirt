@@ -111,7 +111,17 @@ impl State {
         if quick && !out.is_empty() {
             return out;
         }
-        for (addr, _, ours) in self.image.pages() {
+        let mut pages: Vec<u64> = self.image.pages().iter().map(|page| page.0).collect();
+
+        // Of distant memory, the image holds only what was stored to before.
+        if !self.image.distant_ranges().is_empty() {
+            pages.extend(machine.mem.changeable_pages());
+            pages.sort_unstable();
+            pages.dedup();
+        }
+
+        for addr in pages {
+            let ours = self.image.page_bytes(addr).expect("the same program");
             let theirs = machine.mem.page_bytes(addr).expect("the same program");
             if ours == theirs {
                 continue;

@@ -3,10 +3,16 @@
 
 use super::{conditional, indirect_store, loop_fixture, separate_paths, table};
 use crate::devirtualize::{Block, Expression, Options, Program, Route, devirtualize};
+use crate::environment::{Environment, KeyName, Signing};
 use crate::fixture::Word;
+use crate::float::Format;
+use crate::float::tests::{calculations, number};
+use crate::lift::tests::Rng;
 use crate::mem::PAGE;
 use crate::model::tests::DATA;
+use crate::polynomial::PolynomialOp;
 use crate::word::{BinOp, TerOp, UnOp};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -124,6 +130,12 @@ fn standalone_javascript_agrees_on_words_loops_guards_and_lookups() {
     check_javascript(&large_program(), words);
     check_javascript(&word_program(), BOUNDARIES);
 
+    for format in FORMATS {
+        let inputs = float_inputs(format);
+        let inputs: Vec<&[u64]> = inputs.iter().map(<[u64; 3]>::as_slice).collect();
+        check_javascript(&float_program(format), &inputs);
+    }
+
     // Exercise step lookup on both sides of the trace's frame cache.
     let code = [
         0x31, 0xc0, // xor eax, eax
@@ -202,7 +214,13 @@ fn large_program() -> Program {
         accumulator = next + 2;
     }
 
-    route.results[0] = accumulator;
+    route.results[0] = route.code.len() as u32;
+    route.code.push(Expression::Sign {
+        key: KeyName::Db,
+        data: accumulator,
+        modifier: count,
+    });
+    program.tables.keys = Environment::apple(Signing::Arm64e).keys;
 
     program
 }
@@ -210,15 +228,6 @@ fn large_program() -> Program {
 /// Return every intermediate result. A bug in an operation cannot be hidden
 /// by a later mask or a branch that skips the wrong value.
 fn word_program() -> Program {
-    let word = |name: String| Word {
-        name,
-        width: 64,
-        min: 0,
-        max: u64::MAX,
-    };
-    let mut program = Program::empty(&conditional(), 1);
-    let parameters = vec!["left".into(), "right".into(), "divisor".into()];
-    program.inputs = parameters.iter().cloned().map(word).collect();
     let mut code: Vec<_> = (0..3).map(Expression::Input).collect();
 
     for width in [8, 23, 64] {
@@ -276,13 +285,125 @@ fn word_program() -> Program {
                 shift: width,
             });
         }
+
+        for op in [
+            PolynomialOp::CarrylessProduct,
+            PolynomialOp::CarrylessProductHigh,
+        ] {
+            code.push(Expression::Polynomial {
+                op,
+                width,
+                operands: [left, right],
+            });
+        }
+    }
+
+    let column = code.len() as u32;
+    code.push(Expression::Extract {
+        input: 1,
+        low: 16,
+        width: 32,
+    });
+
+    for op in PolynomialOp::ALL.into_iter().filter(|op| !op.is_product()) {
+        code.push(Expression::Polynomial {
+            op,
+            width: 32,
+            operands: [column; 2],
+        });
     }
 
     code.push(Expression::Divide {
         input: 0,
         divisor: (1 << 60) + 1,
     });
-    let results: Vec<_> = (3..code.len() as u32).collect();
+
+    code.extend(KeyName::ALL.map(|key| Expression::Sign {
+        key,
+        data: 0,
+        modifier: 1,
+    }));
+
+    let mut program = straight_program(["left", "right", "divisor"], code);
+    program.tables.keys = Environment::apple(Signing::Arm64e).keys;
+
+    program
+}
+
+/// The results and exceptions of floating-point operations in `format`.
+fn float_program(format: Format) -> Program {
+    let mut code: Vec<_> = (0..3).map(Expression::Input).collect();
+    let mut extracts = HashMap::new();
+
+    for what in calculations() {
+        if what.format != format {
+            continue;
+        }
+
+        let widths = what.op.operand_widths(format);
+        let mut operands = [0; 3];
+
+        for n in 0..what.operands() {
+            let input = n as u32;
+            operands[n] = *extracts.entry((input, widths[n])).or_insert_with(|| {
+                let slot = code.len() as u32;
+                code.push(Expression::Extract {
+                    input,
+                    low: 0,
+                    width: widths[n],
+                });
+
+                slot
+            });
+        }
+
+        for n in what.operands()..3 {
+            operands[n] = operands[0];
+        }
+
+        code.push(Expression::Float { what, operands });
+        code.push(Expression::Raised { what, operands });
+    }
+
+    straight_program(["first", "second", "third"], code)
+}
+
+/// Numbers of `format`, with other bits above them.
+fn float_inputs(format: Format) -> Vec<[u64; 3]> {
+    let mut rng = Rng(0x5555 + format as u64);
+
+    (0..60)
+        .map(|_| {
+            [(); 3].map(|()| {
+                let number = number(format, &mut || rng.next());
+                let above = rng.next();
+
+                match format.width() {
+                    64 => number,
+                    width => above << width | number,
+                }
+            })
+        })
+        .collect()
+}
+
+const FORMATS: [Format; 4] = [Format::Half, Format::Brain, Format::Single, Format::Double];
+
+/// One block that returns its inputs, which come first, and everything that it
+/// computes from them.
+fn straight_program(inputs: [&str; 3], code: Vec<Expression>) -> Program {
+    let word = |name: String| Word {
+        name,
+        width: 64,
+        format: None,
+        min: 0,
+        max: u64::MAX,
+    };
+    let mut program = Program::empty(&conditional(), 1);
+    let parameters = inputs.map(String::from).to_vec();
+    program.inputs = parameters.iter().cloned().map(word).collect();
+
+    let results: Vec<_> = (0..code.len() as u32).collect();
     let formulas: Vec<_> = results.iter().map(|slot| format!("v{slot}")).collect();
     program.outputs = formulas.iter().cloned().map(word).collect();
     program.blocks.push(Block {
@@ -310,6 +431,7 @@ const BOUNDARIES: &[&[u64]] = &[
     &[1 << 63, 0, u64::MAX],
     &[0x8000_0000_0000_0001, 63, 7],
     &[u64::MAX, u64::MAX, u64::MAX],
+    &[0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x1234_5678],
 ];
 
 #[test]
@@ -357,6 +479,13 @@ fn standalone_rust_agrees_on_direct_loop_guarded_and_packed_paths() {
     module(&mut source, "addresses", &moving.program, addresses);
     module(&mut source, "packed", &large, words);
     module(&mut source, "operations", &word_program(), BOUNDARIES);
+
+    for format in FORMATS {
+        let name = format!("{format:?}").to_lowercase();
+        let inputs = float_inputs(format);
+        let inputs: Vec<&[u64]> = inputs.iter().map(<[u64; 3]>::as_slice).collect();
+        module(&mut source, &name, &float_program(format), &inputs);
+    }
 
     compile_and_run(&source);
 }

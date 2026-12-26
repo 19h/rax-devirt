@@ -3,6 +3,7 @@
 
 use super::Error;
 use super::args::{Case, InputValue};
+use devirt::decimal;
 use devirt::fixture::{Fixture, Manifest, Place};
 use std::fs::File;
 use std::io::Read;
@@ -33,6 +34,12 @@ impl<'a> Changes<'a> {
                         .map_err(|error| hint(error, path))?;
 
                     Assignment::Number(name, *number)
+                }
+                InputValue::Decimal(text) => {
+                    let number =
+                        floating_point(manifest, name, text).map_err(|error| hint(error, path))?;
+
+                    Assignment::Number(name, number)
                 }
                 InputValue::File(file) => {
                     let place = manifest.input.iter().find(|input| input.name == *name);
@@ -96,6 +103,20 @@ impl<'a> Changes<'a> {
 
         Ok(values)
     }
+}
+
+/// The bits of a decimal number in the format of an input.
+fn floating_point(manifest: &Manifest, name: &str, text: &str) -> Result<u64, String> {
+    // Say first if there is no such input, or if it has several words.
+    manifest.check_word(name, 0)?;
+
+    let Some(format) = manifest.word_format(name) else {
+        return Err(format!(
+            "input {name:?} is an integer, so it cannot be {text}"
+        ));
+    };
+
+    decimal::parse(format, text).ok_or(format!("{text:?} is no number"))
 }
 
 fn hint(error: String, path: Option<&Path>) -> Error {

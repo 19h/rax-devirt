@@ -5,7 +5,7 @@ use super::args::{Format, Language, Run, Selection};
 use super::catalog;
 use devirt::devirtualize::flow::{Trace, guest};
 use devirt::devirtualize::{Error as RecoveryError, EvalError, Options, Recovery, Strategy};
-use devirt::fixture::{Manifest, Place, Word};
+use devirt::fixture::{Fixture, Place, Word};
 use devirt::machine::Policy;
 use devirt::{devirtualize, model};
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ pub(super) fn run(args: &Run, format: Format) -> Result<Value, Error> {
         "sha256": fixture.manifest.sha256,
         "start": format!("{:#x}", fixture.manifest.start),
         "stop": format!("{:#x}", fixture.manifest.stop),
-        "setup": setup(&fixture.manifest, args),
+        "setup": setup(&fixture, args),
         "strategy": strategy,
         "coverage": program.coverage(),
         "reason": recovery.reason,
@@ -292,7 +292,8 @@ fn diagnostic(error: RecoveryError, cases: usize) -> Error {
 
 /// Record initial setup before overrides. The separate input schema contains
 /// the actual seed words, including any replacements from files.
-fn setup(manifest: &Manifest, args: &Run) -> Value {
+fn setup(fixture: &Fixture, args: &Run) -> Value {
+    let manifest = &fixture.manifest;
     let registers: serde_json::Map<_, _> = manifest
         .registers
         .iter()
@@ -312,6 +313,7 @@ fn setup(manifest: &Manifest, args: &Run) -> Value {
     let family = manifest.family().expect("checked with the image");
     let flags = manifest.rflags.or(manifest.nzcv);
     catalog::describe_flags(&mut setup, family, flags.expect("those of the family"));
+    catalog::describe_environment(&mut setup, fixture.image.environment());
 
     setup
 }
@@ -338,13 +340,16 @@ fn words(schema: &[Word], values: &[u64]) -> Vec<Value> {
         .iter()
         .zip(values)
         .map(|(word, value)| {
-            json!({
+            let mut entry = json!({
                 "name": word.name,
                 "bits": word.width,
                 "min": word.min,
                 "max": word.max,
                 "value": value,
-            })
+            });
+            catalog::describe_format(&mut entry, word);
+
+            entry
         })
         .collect()
 }

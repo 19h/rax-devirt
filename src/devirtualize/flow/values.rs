@@ -4,6 +4,7 @@
 
 use super::names::Names;
 use super::{BinOp, Expression, Slot, TerOp, Test, UnOp};
+use crate::float::Calculation;
 use crate::word;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Index;
@@ -205,8 +206,11 @@ impl Values {
             Expression::Ternary(_, width, ..) | Expression::Extract { width, .. } => {
                 word::mask(width)
             }
-            Expression::Concat { .. } => u64::MAX,
+            Expression::Concat { .. } | Expression::Sign { .. } => u64::MAX,
             Expression::ExtendSign { to, .. } => word::mask(to),
+            Expression::Float { what, .. } => word::mask(what.op.result_width(what.format)),
+            Expression::Raised { .. } => word::mask(8),
+            Expression::Polynomial { width, .. } => word::mask(width),
             Expression::Divide { input, divisor } => self.maximum(input) / divisor,
             Expression::Lookup { bytes, .. } => word::mask(bytes * 8),
         }
@@ -299,6 +303,21 @@ impl Values {
     }
 }
 
+/// An operand that the operation does not use stays the same as the first.
+fn map_float(
+    what: Calculation,
+    operands: [Slot; 3],
+    mut map: impl FnMut(Slot) -> Slot,
+) -> [Slot; 3] {
+    let mut mapped = [map(operands[0]); 3];
+
+    for n in 1..what.operands() {
+        mapped[n] = map(operands[n]);
+    }
+
+    mapped
+}
+
 impl Expression {
     /// Apply a map to operands, preserving widths, immediates and operation.
     pub(super) fn map_operands(self, mut map: impl FnMut(Slot) -> Slot) -> Self {
@@ -331,6 +350,32 @@ impl Expression {
             Self::Lookup { address, bytes } => Self::Lookup {
                 address: map(address),
                 bytes,
+            },
+            Self::Sign {
+                key,
+                data,
+                modifier,
+            } => Self::Sign {
+                key,
+                data: map(data),
+                modifier: map(modifier),
+            },
+            Self::Float { what, operands } => Self::Float {
+                what,
+                operands: map_float(what, operands, map),
+            },
+            Self::Raised { what, operands } => Self::Raised {
+                what,
+                operands: map_float(what, operands, map),
+            },
+            Self::Polynomial {
+                op,
+                width,
+                operands,
+            } => Self::Polynomial {
+                op,
+                width,
+                operands: operands.map(map),
             },
         }
     }

@@ -2,6 +2,8 @@
 //! Slot values are unsigned, masked u64 words, just as in the term evaluator.
 
 use super::Expression;
+use crate::environment::KeyName;
+use crate::float::Calculation;
 use crate::word::{BinOp, TerOp, UnOp, mask};
 
 pub(super) fn render(expression: Expression, arguments: &[&str], indent: &str) -> String {
@@ -49,8 +51,43 @@ pub(super) fn render(expression: Expression, arguments: &[&str], indent: &str) -
         }
         Expression::Divide { divisor, .. } => format!("{first} / {divisor}"),
         Expression::Lookup { bytes, .. } => format!("lookup({first}, {bytes})?"),
+        Expression::Sign { key, .. } => {
+            let modifier = arguments[1];
+            let key = key_constant(key);
+
+            format!("signature::hash({first}, {modifier}, {key}.0, {key}.1)")
+        }
+        Expression::Float { what, .. } => float("value", what, arguments),
+        Expression::Raised { what, .. } => {
+            let raised = float("raised", what, arguments);
+
+            format!("u64::from({raised})")
+        }
+        Expression::Polynomial { op, width, .. } => {
+            let last = arguments.get(1).copied().unwrap_or("0");
+
+            format!("polynomial::value(polynomial::PolynomialOp::{op:?}, {width}, {first}, {last})")
+        }
         Expression::Input(_) | Expression::Constant(_) => unreachable!("leaves are bound directly"),
     }
+}
+
+/// A call of one of the functions in [`crate::float`]. An operand that is not
+/// used is 0.
+fn float(function: &str, what: Calculation, arguments: &[&str]) -> String {
+    let Calculation { op, format, mode } = what;
+    let mode = mode.0;
+    let [first, second, third] = [0, 1, 2].map(|n| arguments.get(n).copied().unwrap_or("0"));
+
+    format!(
+        "float::{function}(float::FloatOp::{op:?}, float::Format::{format:?}, \
+         float::Mode({mode}), {first}, {second}, {third})"
+    )
+}
+
+/// The name of the constant that holds both halves of a key.
+pub(super) fn key_constant(key: KeyName) -> String {
+    format!("KEY_{}", key.name().to_ascii_uppercase())
 }
 
 fn truncate(value: String, width: u8) -> String {

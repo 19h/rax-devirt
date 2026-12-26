@@ -182,6 +182,18 @@ fn propose(rng: &mut Rng, cpu: &Cpu, pc: u64, words: &[u32], changes: bool) -> u
     vary_family(rng, cpu, words)
 }
 
+/// Eight bytes of integers, or of one or two floating-point numbers.
+fn elements(rng: &mut Rng) -> u64 {
+    let mut number = || (rng.below(1 << 14) as f32 - 8192.0) / 32.0;
+    let [first, second] = [number(), number()];
+
+    match rng.below(4) {
+        0 => f64::from(first).to_bits(),
+        1 => u64::from(first.to_bits()) << 32 | u64::from(second.to_bits()),
+        _ => rng.word(),
+    }
+}
+
 /// The state in which a program starts.
 fn start(rng: &mut Rng) -> Cpu {
     let mut cpu = Cpu::new(Family::Aarch64);
@@ -200,8 +212,8 @@ fn start(rng: &mut Rng) -> Cpu {
     }
 
     for n in 0..32 {
-        cpu.set(Reg::v(n, 0), rng.word());
-        cpu.set(Reg::v(n, 1), rng.word());
+        cpu.set(Reg::v(n, 0), elements(rng));
+        cpu.set(Reg::v(n, 1), elements(rng));
     }
 
     let stack = DATA + PAGE as u64 + 16 * rng.below(6);

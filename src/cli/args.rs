@@ -3,11 +3,13 @@
 use clap::builder::PossibleValuesParser;
 use clap::error::ErrorKind;
 use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use devirt::capture::{Access, Launch};
 use devirt::fixture::{Patch, Place, Region, hex};
 use devirt::micro::{Family, Reg};
-use devirt::{ReplayOptions, detect, formula, model, slice::Follow};
+use devirt::{ReplayOptions, decimal, detect, float, formula, model, slice::Follow};
+use std::io::Write;
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(super) enum Format {
@@ -110,9 +112,11 @@ pub(super) enum Command {
     Detect(DetectIt),
     /// Measure which instructions and inputs contribute to the results.
     Slice(SliceIt),
-    /// Run a Linux program to an address and save its memory as an ELF.
+    /// Run a Linux or macOS program to an address and save its memory as an ELF.
     ///
-    /// The report includes the register values needed to resume in a fixture.
+    /// The report includes the register values needed to resume in a fixture. The
+    /// program runs in a sandbox. A macOS program needs a Mac. Its snapshot has
+    /// the parts of the system libraries that the program uses until it ends.
     Capture(CaptureIt),
     /// Show the linked Z3 version.
     Z3,
@@ -130,6 +134,11 @@ pub(super) struct CaptureIt {
     /// File to use as standard input.
     #[arg(long)]
     pub input: Option<PathBuf>,
+    #[command(flatten)]
+    pub startup: Startup,
+    /// Also save this part of the system libraries. Repeat for more parts.
+    #[arg(long, value_name = "ADDRESS:BYTES", value_parser = mapping)]
+    pub include: Vec<Region>,
     /// Instruction budget across the program and its children.
     #[arg(long, default_value_t = 10_000_000_000)]
     pub limit: u64,
@@ -138,12 +147,61 @@ pub(super) struct CaptureIt {
     pub no_end: bool,
 }
 
+/// What a program gets when it is started.
+#[derive(Args)]
+pub(super) struct Startup {
+    /// Argument for the program. Repeat for more arguments.
+    #[arg(long = "arg", value_name = "TEXT", allow_hyphen_values = true)]
+    pub arguments: Vec<String>,
+    /// Environment variable for the program. Repeat for more variables.
+    #[arg(long = "env", value_name = "NAME=VALUE", value_parser = variable)]
+    pub variables: Vec<(String, String)>,
+    /// Let the program find a file, such as a library, at this absolute path.
+    #[arg(long = "file", value_name = "GUEST=HOST", value_parser = supplied_file)]
+    pub files: Vec<(String, PathBuf)>,
+    /// Give a macOS program full access to this Mac. Only for programs you trust.
+    ///
+    /// It can then change files, use the network and start other processes, with
+    /// your permissions. Without this option it is in a sandbox and can do none
+    /// of this.
+    #[arg(long, conflicts_with = "files")]
+    pub host_access: bool,
+}
+
+impl Startup {
+    /// Everything that a capture needs to know. A program with access to the
+    /// host is announced first.
+    pub fn launch(&self, program: &Path, input: Vec<u8>, at: u64, limit: u64) -> Launch {
+        if self.host_access {
+            let name = program.display();
+            // Nobody may be reading. That is no reason to stop.
+            let _ = writeln!(
+                std::io::stderr(),
+                "devirt: warning: {name} runs with access to this Mac and can change its files, \
+                 use the network and start processes"
+            );
+        }
+
+        Launch {
+            arguments: self.arguments.clone(),
+            variables: self.variables.clone(),
+            files: self.files.iter().cloned().collect(),
+            access: if self.host_access {
+                Access::Host
+            } else {
+                Access::Closed
+            },
+            ..Launch::new(input, at, limit)
+        }
+    }
+}
+
 #[derive(Args)]
 pub(super) struct Inputs {
     /// TOML manifest path or a short name from `devirt list`.
     #[arg(value_name = "FIXTURE")]
     pub manifest: PathBuf,
-    /// Set an input or word, e.g. n=5, credit=0x40 or order=@FILE. Applied in order.
+    /// Set an input or word, e.g. n=5, credit=0x40, rate=1.25 or order=@FILE. Applied in order.
     #[arg(short, long = "set", value_name = "NAME=VALUE", value_parser = assignment)]
     pub set: Vec<(String, InputValue)>,
 }
@@ -151,6 +209,8 @@ pub(super) struct Inputs {
 #[derive(Clone)]
 pub(super) enum InputValue {
     Number(u64),
+    /// A floating-point number in decimal notation.
+    Decimal(String),
     File(String),
 }
 
@@ -285,8 +345,25 @@ pub(super) enum Architecture {
     Aarch64,
 }
 
+/// Which pointers an AArch64 program signs.
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum Signing {
+    /// None, so an instruction that signs or checks one does nothing.
+    Off,
+    /// Return addresses, like an arm64 program on a Mac.
+    Arm64,
+    /// Return addresses, code and data. Load the arm64e part of a universal file.
+    Arm64e,
+}
+
 #[derive(Args)]
 #[command(group(ArgGroup::new("region").args(["start", "layout"])))]
+#[command(group(
+    ArgGroup::new("started")
+        .args(["arguments", "variables", "files", "host_access"])
+        .multiple(true)
+        .requires("capture")
+))]
 #[command(next_help_heading = "Direct image input")]
 pub(super) struct Direct {
     /// Start a region at this address in an ELF, PE, arm64 Mach-O or flat image.
@@ -295,7 +372,8 @@ pub(super) struct Direct {
     /// Exclusive end address of the region.
     #[arg(long, value_parser = number, requires = "start")]
     pub stop: Option<u64>,
-    /// Name an input. Use REG+REG for mirrors or @ADDRESS for memory.
+    /// Name an input. Use REG+REG for mirrors or @ADDRESS for memory. For a floating-point
+    /// number, use d0, s0 or h0, or f64, f32 or f16 in place of BYTES.
     #[arg(long, value_name = "NAME=LOCATION[:BYTES]", value_parser = place, requires = "start")]
     pub input: Vec<Place>,
     /// Name an output in a register or at @ADDRESS. Use eax or w0 for 4 bytes, rax or x0 for 8.
@@ -310,6 +388,9 @@ pub(super) struct Direct {
     /// Instruction set of the headerless code. Defaults to x86-64.
     #[arg(long, value_enum, requires = "raw_base")]
     pub arch: Option<Architecture>,
+    /// Pointers that AArch64 code signs. Defaults to the format of the image.
+    #[arg(long, value_enum, requires = "region")]
+    pub signing: Option<Signing>,
     /// Set an initial register. Repeat for more registers.
     #[arg(long, value_name = "REG=VALUE", value_parser = register, requires = "region")]
     pub register: Vec<(String, u64)>,
@@ -325,16 +406,20 @@ pub(super) struct Direct {
     /// Initial N, Z, C and V for a direct start of AArch64 code, in bits 31 to 28.
     #[arg(long, value_parser = number, requires = "region", conflicts_with = "rflags")]
     pub nzcv: Option<u64>,
-    /// Start the Linux ELF in RAX and capture its state at the region in memory.
+    /// Start the Linux or macOS program in RAX and capture its state at the region.
     #[arg(
         long,
         requires = "region",
-        conflicts_with_all = ["register", "map", "data", "rflags", "nzcv", "raw_base"],
+        conflicts_with_all = [
+            "register", "map", "data", "rflags", "nzcv", "raw_base", "signing",
+        ],
     )]
     pub capture: bool,
-    /// Standard input for the captured Linux program. Use - to pipe guest data.
+    /// Standard input for the captured program. Use - to pipe guest data.
     #[arg(long, value_name = "FILE", requires = "capture")]
     pub stdin: Option<PathBuf>,
+    #[command(flatten)]
+    pub startup: Startup,
     /// Maximum startup instructions before the region (default 10 billion).
     #[arg(long, requires = "capture", value_parser = clap::value_parser!(u64).range(1..))]
     pub capture_limit: Option<u64>,
@@ -460,22 +545,59 @@ fn split(text: &str) -> Result<(&str, &str), String> {
     Ok((name, value))
 }
 
-/// The register whose low half has the name: eax to edi, or w0 to w30.
-fn dword_register(text: &str) -> Option<Reg> {
-    let name = text.to_ascii_lowercase();
+/// An environment variable, whose value can be empty.
+fn variable(text: &str) -> Result<(String, String), String> {
+    let (name, value) = text
+        .split_once('=')
+        .filter(|(name, _)| !name.is_empty())
+        .ok_or("expected NAME=VALUE")?;
 
-    if let Some(number) = name.strip_prefix('w') {
-        return Reg::from_name(&format!("x{number}")).filter(|reg| reg.family() == Family::Aarch64);
+    Ok((name.into(), value.into()))
+}
+
+fn supplied_file(text: &str) -> Result<(String, PathBuf), String> {
+    let (guest, host) = split(text).map_err(|_| "expected GUEST=HOST")?;
+
+    if !guest.starts_with('/') {
+        return Err("the path in the guest has to start with /".into());
     }
 
-    let suffix = name.strip_prefix('e')?;
+    Ok((guest.into(), host.into()))
+}
 
-    Reg::from_name(&format!("r{suffix}")).filter(|reg| reg.0 <= Reg::RDI.0)
+/// The low bytes of a register, which have a name of their own.
+struct LowPart {
+    reg: Reg,
+    bytes: u64,
+    /// What they hold if the name is one for floating-point numbers.
+    format: Option<float::Format>,
+}
+
+/// The part with the name: eax to edi and w0 to w30, or the numbers d0 to d31,
+/// s0 to s31 and h0 to h31.
+fn low_part(text: &str) -> Option<LowPart> {
+    let name = text.to_ascii_lowercase();
+    let (kind, suffix) = name.split_at_checked(1)?;
+    let (full, bytes, format) = match kind {
+        "e" => (format!("r{suffix}"), 4, None),
+        "w" => (format!("x{suffix}"), 4, None),
+        "d" => (format!("v{suffix}.0"), 8, Some(float::Format::Double)),
+        "s" => (format!("v{suffix}.0"), 4, Some(float::Format::Single)),
+        "h" => (format!("v{suffix}.0"), 2, Some(float::Format::Half)),
+        _ => return None,
+    };
+    let reg = Reg::from_name(&full)?;
+    let is_part = match kind {
+        "e" => reg.0 <= Reg::RDI.0,
+        _ => reg.family() == Family::Aarch64,
+    };
+
+    is_part.then_some(LowPart { reg, bytes, format })
 }
 
 fn register_name(text: &str) -> Result<String, String> {
-    if let Some(reg) = dword_register(text) {
-        return Ok(reg.to_string());
+    if let Some(part) = low_part(text) {
+        return Ok(part.reg.to_string());
     }
 
     let text = match text {
@@ -493,9 +615,10 @@ fn register_name(text: &str) -> Result<String, String> {
 
 fn register(text: &str) -> Result<(String, u64), String> {
     let (name, value) = split(text)?;
-    let value = number(value)?;
+    let part = low_part(name);
+    let value = number_in(part.as_ref().and_then(|part| part.format), value)?;
 
-    if dword_register(name).is_some() && value > u64::from(u32::MAX) {
+    if part.is_some_and(|part| part.bytes < 8 && value >> (8 * part.bytes) != 0) {
         return Err(format!("{value:#x} does not fit {name}"));
     }
 
@@ -531,18 +654,33 @@ fn mapping(text: &str) -> Result<Region, String> {
     })
 }
 
-fn width(text: &str) -> Result<(&str, u64), String> {
-    match text.split_once(':') {
-        Some((value, bytes)) => Ok((value, number(bytes)?)),
-        None => Ok((text, 8)),
-    }
+/// How many bytes a place or a value has, and what they hold if the text ends
+/// with the name of a floating-point format in place of a number.
+struct Width {
+    bytes: u64,
+    format: Option<float::Format>,
+}
+
+/// The text before a width, and the width if there is one.
+fn width(text: &str) -> Result<(&str, Option<Width>), String> {
+    let Some((value, width)) = text.split_once(':') else {
+        return Ok((text, None));
+    };
+    let format = decimal::format_named(width);
+    let bytes = match format {
+        Some(format) => u64::from(format.width() / 8),
+        None => number(width)?,
+    };
+
+    Ok((value, Some(Width { bytes, format })))
 }
 
 fn data(text: &str) -> Result<Patch, String> {
     let (address, value) = split(text)?;
     let at = number(address)?;
-    let (value, size) = width(value)?;
-    let initial = number(value)?;
+    let (value, width) = width(value)?;
+    let size = width.as_ref().map_or(8, |width| width.bytes);
+    let initial = number_in(width.and_then(|width| width.format), value)?;
 
     if !(1..=8).contains(&size) || at.checked_add(size).is_none() {
         return Err("a data word needs 1 to 8 bytes at a non-wrapping address".into());
@@ -563,9 +701,9 @@ fn data(text: &str) -> Result<Patch, String> {
 
 fn place(text: &str) -> Result<Place, String> {
     let (name, location) = split(text)?;
-    let (at, size) = width(location)?;
+    let (at, width) = width(location)?;
 
-    if size == 0 {
+    if width.as_ref().is_some_and(|width| width.bytes == 0) {
         return Err("a place needs at least one byte".into());
     }
 
@@ -573,26 +711,36 @@ fn place(text: &str) -> Result<Place, String> {
         name: name.into(),
         reg: Vec::new(),
         mem: None,
-        size,
+        size: 8,
+        format: None,
         fields: Vec::new(),
     };
 
     if let Some(address) = at.strip_prefix('@') {
         place.mem = Some(number(address)?);
     } else {
-        if at.split('+').any(|name| dword_register(name).is_some()) {
-            if !location.contains(':') {
-                place.size = 4;
-            } else if size > 4 {
-                return Err("a 32-bit register holds at most 4 bytes".into());
+        let parts = at.split('+').filter_map(low_part);
+
+        // The narrowest register decides about the others that mirror it.
+        if let Some(part) = parts.min_by_key(|part| part.bytes) {
+            let (most, bits) = (part.bytes, 8 * part.bytes);
+
+            if width.as_ref().is_some_and(|width| width.bytes > most) {
+                return Err(format!("a {bits}-bit register holds at most {most} bytes"));
             }
+
+            (place.size, place.format) = (part.bytes, part.format);
         }
 
-        if size > 8 {
+        if width.as_ref().is_some_and(|width| width.bytes > 8) {
             return Err("a register holds at most 8 bytes".into());
         }
 
         place.reg = at.split('+').map(register_name).collect::<Result<_, _>>()?;
+    }
+
+    if let Some(width) = width {
+        (place.size, place.format) = (width.bytes, width.format);
     }
 
     Ok(place)
@@ -615,9 +763,29 @@ fn assignment(text: &str) -> Result<(String, InputValue), String> {
         .ok_or("expected NAME=VALUE or NAME=@FILE")?;
     let value = match value.strip_prefix('@') {
         Some(file) => InputValue::File(file.into()),
+        // Only the declaration of the input says how many bits this has.
+        None if has_fraction(value) => InputValue::Decimal(value.into()),
         None => InputValue::Number(number(value)?),
     };
     Ok((name.into(), value))
+}
+
+/// True for a floating-point number, which has a point or an exponent or is
+/// infinite. Everything else is an integer.
+fn has_fraction(text: &str) -> bool {
+    let has_mark = text.contains(['.', 'e', 'E']) || text.ends_with("inf");
+
+    has_mark && text.parse::<f64>().is_ok()
+}
+
+/// An integer, or the bits of a floating-point number if there is a format.
+fn number_in(format: Option<float::Format>, text: &str) -> Result<u64, String> {
+    match format {
+        Some(format) if has_fraction(text) => {
+            decimal::parse(format, text).ok_or(format!("{text:?} is no number"))
+        }
+        _ => number(text),
+    }
 }
 
 fn number(text: &str) -> Result<u64, String> {

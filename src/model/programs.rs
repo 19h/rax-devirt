@@ -12,6 +12,7 @@ fn register(name: &str, reg: &str, size: u64) -> Place {
         reg: vec![reg.into()],
         mem: None,
         size,
+        format: None,
         fields: Vec::new(),
     }
 }

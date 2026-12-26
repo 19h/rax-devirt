@@ -3,9 +3,12 @@
 use super::Error;
 use super::args::Inputs;
 use super::changes::Changes;
-use devirt::fixture::{Fixture, Manifest, Place};
+use devirt::capture::Access;
+use devirt::decimal;
+use devirt::environment::Environment;
+use devirt::fixture::{Fixture, Manifest, Place, Word};
 use devirt::micro::Family;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -105,6 +108,7 @@ impl Inputs {
             "maps": maps(m),
         });
         name_architecture(&mut report, fixture.cpu.family);
+        describe_environment(&mut report, fixture.image.environment());
 
         Ok(report)
     }
@@ -126,6 +130,22 @@ pub(super) fn describe_flags(report: &mut Value, family: Family, flags: u64) {
 
     name_architecture(report, family);
     report[name] = json!(format!("{flags:#x}"));
+}
+
+/// Add the rules that a program runs by, in the form that a manifest takes them.
+/// The default ones are left out. A program for x86 never has others.
+pub(super) fn describe_environment(report: &mut Value, environment: &Environment) {
+    if *environment != Environment::default() {
+        report["environment"] = json!(environment);
+    }
+}
+
+/// Say what a captured program could reach, unless it was in a sandbox.
+pub(super) fn describe_access(report: &mut Value, access: Access) {
+    match access {
+        Access::Closed => {}
+        Access::Host => report["access"] = "host".into(),
+    }
 }
 
 pub(super) fn patches(manifest: &Manifest) -> Vec<Value> {
@@ -156,6 +176,29 @@ pub(super) fn maps(manifest: &Manifest) -> Vec<Value> {
         .collect()
 }
 
+/// Add the format of a word that holds a floating-point number.
+pub(super) fn describe_format(report: &mut Value, word: &Word) {
+    if let Some(format) = word.format {
+        report["format"] = decimal::format_name(format).into();
+    }
+}
+
+/// Add the formats of the outputs that are floating-point numbers, by name.
+pub(super) fn describe_formats(report: &mut Value, outputs: &[Word]) {
+    let formats: Map<String, Value> = outputs
+        .iter()
+        .filter_map(|word| {
+            let format = decimal::format_name(word.format?);
+
+            Some((word.name.clone(), format.into()))
+        })
+        .collect();
+
+    if !formats.is_empty() {
+        report["formats"] = formats.into();
+    }
+}
+
 fn describe(place: &Place, values: &mut impl Iterator<Item = u64>) -> Value {
     let mut offset = 0;
     let mut words = Vec::new();
@@ -163,6 +206,7 @@ fn describe(place: &Place, values: &mut impl Iterator<Item = u64>) -> Value {
         let mut word = json!({
             "name": w.name, "bits": w.width, "offset": offset, "min": w.min, "max": w.max,
         });
+        describe_format(&mut word, &w);
         if let Some(value) = values.next() {
             word["value"] = json!(value);
         }

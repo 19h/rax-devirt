@@ -24,8 +24,10 @@
 
 use crate::cpu::Cpu;
 use crate::exec::Access;
+use crate::float::{Calculation, Mode};
 use crate::mem::{Denied, Image, Memory};
 use crate::micro::{Family, Fault, Flag, Flow, Micro, Place, Reg, Tmp, Uop};
+use crate::polynomial;
 use crate::term::{Graph, LeafId, Node, Rom, TermId};
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -947,6 +949,28 @@ impl Machine {
         self.syms[t as usize] == Sym::None
     }
 
+    /// Terms of the operands that a floating-point operation uses, or `None` if
+    /// all of them are only numbers.
+    fn float_operands(
+        &mut self,
+        calculation: Calculation,
+        operands: [Tmp; 3],
+    ) -> Option<Vec<TermId>> {
+        let operands = &operands[..calculation.operands()];
+
+        if operands.iter().all(|&t| self.is_plain(t)) {
+            return None;
+        }
+
+        let widths = calculation.op.operand_widths(calculation.format);
+        let terms = operands
+            .iter()
+            .zip(widths)
+            .map(|(&t, w)| self.operand(t, w));
+
+        Some(terms.collect())
+    }
+
     /// Execute one translated instruction.
     ///
     /// `after` is the state in which the executor left the same instruction.
@@ -1100,6 +1124,71 @@ impl Machine {
                     }
                     self.define(dst, num, sym);
                 }
+                Uop::Sign {
+                    dst,
+                    key,
+                    data,
+                    modifier,
+                } => {
+                    let value = self.graph.keys()[&key];
+                    let num = value.hash(self.nums[data as usize], self.nums[modifier as usize]);
+                    let mut sym = Sym::None;
+                    if !(self.is_plain(data) && self.is_plain(modifier)) {
+                        let (data, modifier) = (self.operand(data, 64), self.operand(modifier, 64));
+                        let t = self.graph.sign(key, data, modifier);
+                        sym = Sym::of(self.simplest(t, num));
+                    }
+                    self.define(dst, num, sym);
+                }
+                Uop::Float {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                } => {
+                    let mode = Mode(self.nums[mode as usize] as u8);
+                    let calculation = Calculation { op, format, mode };
+                    let num = calculation.value([a, b, c].map(|t| self.nums[t as usize]));
+                    let mut sym = Sym::None;
+                    if let Some(operands) = self.float_operands(calculation, [a, b, c]) {
+                        let t = self.graph.float(calculation, &operands);
+                        sym = Sym::of(self.simplest(t, num));
+                    }
+                    self.define(dst, num, sym);
+                }
+                Uop::Raised {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                } => {
+                    let mode = Mode(self.nums[mode as usize] as u8);
+                    let calculation = Calculation { op, format, mode };
+                    let raised = calculation.raised([a, b, c].map(|t| self.nums[t as usize]));
+                    let mut sym = Sym::None;
+                    if let Some(operands) = self.float_operands(calculation, [a, b, c]) {
+                        let t = self.graph.raised(calculation, &operands);
+                        sym = Sym::of(self.simplest(t, raised.into()));
+                    }
+                    self.define(dst, raised.into(), sym);
+                }
+                Uop::Polynomial { op, w, dst, a, b } => {
+                    let [x, y] = [a, b].map(|t| self.nums[t as usize]);
+                    let num = polynomial::value(op, w, x, y);
+                    let mut sym = Sym::None;
+                    if !(self.is_plain(a) && self.is_plain(b)) {
+                        let (a, b) = (self.operand(a, w), self.operand(b, w));
+                        let t = self.graph.polynomial(op, a, b);
+                        sym = Sym::of(self.simplest(t, num));
+                    }
+                    self.define(dst, num, sym);
+                }
                 Uop::Load { dst, addr, size } => {
                     let at = self.nums[addr as usize];
                     let index = self.tmp_term(addr, 64);
@@ -1148,15 +1237,15 @@ impl Machine {
                         self.constrain(Why::Fault(fault), term, 1);
                     }
                 }
-                Uop::Pin { src } => {
+                Uop::Pin { src, .. } => {
                     if let Sym::Term(term) = self.syms[src as usize] {
                         self.constrain(Why::Operand, term, self.nums[src as usize]);
                     }
                 }
                 Uop::External { dst, what } => {
-                    let num = after.reg(what.register()) & word::mask(32);
+                    let num = after.reg(what.register()) & word::mask(what.width());
                     self.values.push(num);
-                    let term = self.graph.external(self.step, what, 32);
+                    let term = self.graph.external(self.step, what, what.width());
                     self.define(dst, num, Sym::Term(term));
                 }
             }

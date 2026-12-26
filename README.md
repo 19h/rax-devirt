@@ -10,7 +10,7 @@ an existing manifest. The captured checkout below ships with its input and image
 
 Build in this directory on x86-64 Linux or on macOS with Apple silicon. You
 need the adjacent [RAX checkout](../rax4/README.md) at
-`1999684dc1b2b586182e299fc46a5f9a8d252c01`, Rust 1.95 or later, a C++20
+`945cbb7e13c961a64ccf4802cde7c7ae8b9431da`, Rust 1.95 or later, a C++20
 compiler, CMake 3.26 or later and Python 3 for the vendored Z3 build. On Linux
 the [Cargo configuration](.cargo/config.toml) targets x86-64-v3.
 
@@ -122,8 +122,8 @@ devirt run "$image" --start "$entry" --stop "$stop" \
 ```
 
 - Load a fixed-address ELF for x86-64 or AArch64, a PE32 for i386, a PE32+ for
-  x86-64 or ARM64, or an arm64 Mach-O at its preferred base. For flat code give
-  `--raw-base ADDRESS`, and `--arch aarch64` if it is not for x86-64.
+  x86-64 or ARM64, or an arm64 or arm64e Mach-O at its preferred base. For flat
+  code give `--raw-base ADDRESS`, and `--arch aarch64` if it is not for x86-64.
   The PE loader maps sections and headers. Supply
   any required process state yourself. Windows startup and imports are outside
   this loader's scope.
@@ -133,7 +133,8 @@ devirt run "$image" --start "$entry" --stop "$stop" \
 - Use `NAME=REG[:BYTES]`, `NAME=REG+REG[:BYTES]` for copies of one input, or
   `NAME=@ADDRESS[:BYTES]` for memory. The CLI accepts `eax` through `edi` as
   four-byte locations, including `esp` and `ebp`, and also `w0` through `w30`.
-  Other locations default to
+  The [floating-point registers](#floating-point-numbers) of AArch64 are `d0`,
+  `s0` and `h0`. Other locations default to
   eight **bytes**. In a manifest use the full lane name and size, such as
   `reg = ["rax"]` and `size = 4` for EAX. Copies must agree in the declared
   low bytes after applying `-s`. Large memory places
@@ -144,10 +145,15 @@ devirt run "$image" --start "$entry" --stop "$stop" \
   only.
 - `--layout FIXTURE` supplies only the boundaries and input/output declarations
   from a TOML file. The target supplies its own bytes. Use `--capture` to run a
-  Linux ELF in RAX until the entry, optionally with `--stdin FILE`. When the
+  Linux ELF, or on a Mac a [macOS program](#capturing-a-macos-program), in RAX
+  until the entry, optionally with `--stdin FILE`. When the
   executable comes from a file, use `--stdin -` to pipe the guest's data.
   Startup state replaces manual setup, and `--capture-limit` bounds startup
   separately.
+- A captured program gets arguments with `--arg TEXT`, environment variables with
+  `--env NAME=VALUE`, and files with `--file GUEST=HOST`, each as often as
+  needed. `GUEST` is the absolute path at which the program finds the file, for
+  example that of a library that comes with it.
 - For a repeatable, hash-checked setup, pass the TOML file itself as the target.
   The manifest accepts either `image` or `elf` as its image path. All names,
   locations, initial values and declared ranges come from the supplied setup.
@@ -193,25 +199,157 @@ The total is 22069. Large orders get five percent off, members three, and
 members with a large order eight. The interpreter needs 428 instructions for
 this order.
 
-- **Registers** are `x0` to `x30`, `sp`, `tpidr_el0`, and `v0.0` to `v31.1` for
-  the low and high halves of the SIMD registers. On the command line `w0` to
-  `w30` have four bytes, and `fp` and `lr` are other names of `x29` and `x30`.
-  `fpcr` and `fpsr` can be set for the start but are neither inputs nor outputs.
+- **Registers** are `x0` to `x30`, `sp`, `tpidr_el0`, `tpidrro_el0`, and `v0.0`
+  to `v31.1` for the low and high halves of the SIMD registers. On the command
+  line `w0` to `w30` have four bytes, and `fp` and `lr` are other names of `x29`
+  and `x30`. `fpcr`, `fpsr` and `dit` can be set for the start but are neither
+  inputs nor outputs.
 - **Flags** are set with `--nzcv`, or with `nzcv` in a manifest in place of
   `rflags`. N, Z, C and V are bits 31 to 28. Reports for AArch64 have
-  `"architecture": "aarch64"` and `nzcv`. Those for x86 are as before.
-- **Instructions** that translate are those on integers: general registers,
-  loads and stores, the atomics of ARMv8.1, and SIMD. Floating-point
-  arithmetic, cryptography, LDXR and STXR, SVE and most system registers are
+  `"architecture": "aarch64"`, `nzcv` and `environment`. Those for x86 are as
+  before.
+- **Instructions** that translate are those on integers, SIMD, floating point,
+  the atomics of ARMv8.1, exclusive loads and stores, AES, SHA-1, SHA-2, SHA-3,
+  and pointer authentication. SVE, SME, memory tagging and a few others are
   refused with an error that names the instruction. See the
   [known limits](DESIGN.md#known-limits).
-- **Mach-O** files are loaded thin or from a universal file. Current Apple
-  linkers encode pointers as chained fixups, which are refused. Link with
-  `-Wl,-no_fixup_chains`. Files for `arm64e`, encrypted ones and object files
-  are refused too.
-- **Captures** run statically linked programs on every host. A program that
-  needs a dynamic loader also needs the libraries for its processor, so it needs
-  a Linux host that has them.
+- **Mach-O** files are loaded thin or from a universal file, with the pointers
+  that dyld would put into them. Encrypted files, object files, and files of a
+  kernel or of the shared cache are refused.
+- **Captures** of Linux programs that are linked statically work on every host. A
+  program that needs a dynamic loader also needs the libraries for its processor,
+  so it needs a Linux host that has them, or gets them with `--file`.
+
+### Reading an arm64e region
+
+Code for arm64e signs its pointers and checks them before it uses them. This
+needs no option, because the file says which kind it is. This
+[test program](tests/macos/signed.c) reaches the handlers of a small interpreter
+through signed pointers. On a Mac, build it and look up two addresses. They
+depend on the compiler.
+
+```sh
+xcrun clang -O2 -arch arm64e -o signed tests/macos/signed.c
+start=0x$(nm signed | awk '$3 == "_interpret" { print $1 }')
+stop=0x$(nm signed | awk '$3 == "_landing" { print $1 }')
+
+devirt run signed --start $start --stop $stop --input value=x0 --output result=x0 \
+  --map 0x700000:0x10000 --register sp=0x70fff0 --register lr=$stop \
+  -s value=5 --check value=6 --format text
+```
+
+The result is 10289651378104175114, as `./signed 5` prints. Loading and running
+the file this way needs no Mac.
+
+- **Signatures** depend on secret keys, and Apple's way to compute them is not
+  public. A file on its own gets fixed keys that the crate documents, and the
+  algorithm of the Arm architecture, QARMA5. So the bits of a signed pointer are
+  never those of a real Mac. A program that only signs and checks its pointers
+  cannot tell. In the recovered program the two cancel.
+- **A wrong signature** ends the run, as it ends the program on a current Mac. If
+  the input decides whether a signature is right, that becomes a guard.
+- **`--signing`** overrides what the file says. `off` leaves all pointers plain,
+  `arm64` signs return addresses only, and `arm64e` signs all kinds. Of a
+  universal file with both parts, `arm64e` takes the one for arm64e. Without the
+  option it is the one for arm64.
+- **Imports** are not resolved, because no library is loaded. A region that calls
+  one ends with its name, as in `the program needs _getenv, which its file
+  imports`. Capture the running program instead.
+- **A manifest** keeps these rules in a table `[environment]`, with the keys
+  below it in `[environment.keys]`. Without the table, the format of the image
+  decides. Reports for AArch64 show them under `environment`.
+
+### Capturing a macOS program
+
+On a Mac, `--capture` starts a program for arm64 or arm64e in RAX, with the dyld
+and the libraries of this Mac, and stops it at the start of the region. This is
+the way to code that a program unpacks first, and to code that calls into
+libraries. Addresses are those that a disassembler shows, because nothing slides.
+This [test program](tests/macos/captured.c) decodes a function to 0x500000000 and
+calls it.
+
+```sh
+xcrun clang -O2 -arch arm64e -o captured tests/macos/captured.c
+stop=0x$(nm captured | awk '$3 == "_show" { print $1 }')
+
+devirt run captured --capture --arg unpack --arg 1234567 \
+  --start 0x500000000 --stop $stop --input value=x0 --output result=x0 \
+  --check value=5 --flow
+```
+
+It prints the function that the file does not show.
+
+```text
+result = (value ^ concat(u51(value), 0, 13)) + 77
+
+return result
+```
+
+Programs of Apple work as well. For example,
+`devirt capture /bin/echo --at 0x1000004f0 --arg hello --out echo.elf` stops at
+`main` in the one of macOS 27.3.
+
+- **The sandbox** is closed unless you open it. The program sees the libraries of
+  this Mac, what `--file` gives it, its standard input, and nothing else. It
+  cannot change a file or use the network.
+- **`--host-access`** gives a macOS program everything that you can do: it can
+  read and change your files, use the network and start other programs, which go
+  on after devirt has ended. Use it only for programs that you trust. It prints
+  a warning first, and reports have `"access": "host"`. It does not go together
+  with `--file`. A program with windows may still not start.
+- **Snapshots** from `devirt capture` hold the memory of the program and those
+  parts of the libraries that it used until its end. If a replay needs another
+  part, it ends with its address. Add that with `--include ADDRESS:BYTES`. With
+  `--no-end` the program is not run on after the snapshot, which then has only
+  what was used before. The snapshot can be replayed on any host. Copy the
+  registers, `nzcv` and `environment` from the report into the manifest.
+- **An address can be missed.** Every thread of the program stops at it, but a
+  child process does not.
+- **Two captures can differ** in small ways, because the clocks are those of this
+  Mac. The random numbers of the program are the same each time.
+
+### Floating-point numbers
+
+`d0`, `s0` and `h0` name registers that hold a number of 64, 32 or 16 bits. For
+memory, or to be explicit, put `f64`, `f32`, `f16` or `bf16` in place of the
+number of bytes, as in `rate=@0x4025f0:f64`. In a manifest the place has
+`format = "f64"`, and the register is the lane, `v0.0` for `d0`. The code here
+is `fmul d0, d0, d1`, then `fadd d0, d0, d2`, then `fcvtas x0, d0`.
+
+```sh
+printf '\000\010\141\036\000\050\142\036\000\000\144\236' |
+  devirt run - --raw-base 0x10000 --arch aarch64 --start 0x10000 --stop 0x1000c \
+    --input price=d0 --input rate=d1 --input fee=d2 \
+    --output total=d0 --output cents=x0 \
+    -s price=1999.0 -s rate=1.25 -s fee=0.5 --check price=250.0,fee=-0.75 --format text
+```
+
+```text
+total = f64_add(f64_mul(price, rate), fee)
+cents = f64_to_signed64_away(total, 0)
+```
+
+The total is 2499.25 and `cents` is 2499.
+
+- **A value with a point or an exponent** is a decimal number, such as `1999.0`,
+  `2e3` or `-1.0`. So is `inf`. An integer is the *bits* of the number, in decimal
+  or hexadecimal, as for every other word. So `price=1999` is a tiny number and
+  not 1999. Text reports show both, and JSON always has the exact bits.
+- **Names of operations** begin with the format. If one does not round to the
+  nearest number, with ties to even, the name ends with how it does: `up`,
+  `down`, `truncated`, `away` for ties away from zero, or `odd`. After that,
+  `flush` says that tiny numbers count as zero, and `default_nan` that a NaN
+  loses its bits. An example is `f64_mul_up_flush`.
+- **Operands** are those of the instruction. `f64_add_product(a, b, c)` is
+  `a + b * c`, rounded once. The second one of a conversion between numbers and
+  integers is the power of two that it scales by.
+- **The way to round** comes from FPCR. A recovered program has the one that
+  FPCR had in the run, which the names show. Set another with
+  `--register fpcr=0x400000`.
+- **Nothing is simplified** except operations on constants, because the usual
+  rules for numbers do not hold here. z3 can take long for products and
+  quotients of 64 bits. A search that it does not finish leaves a guarded
+  program, not a wrong one.
 
 ### Coverage and verification
 
@@ -278,7 +416,7 @@ store the computation as a compact sequence of word operations.
 | Does the path formula agree with other runs? | `devirt formula checkout-capture --checks 4` |
 | What happens across iterations of a loop? | `devirt recover factorial -s n=5` |
 | Which functions act as primitives or dispatchers? | `devirt detect factorial` |
-| How do I create my own Linux snapshot? | `devirt capture --help` |
+| How do I create my own Linux or macOS snapshot? | `devirt capture --help` |
 | Which solver is linked? | `devirt z3` |
 
 `devirt` shows a quick start. `devirt COMMAND --help` shows the options and
@@ -299,6 +437,7 @@ a TOML path directly. The ELF path is relative to that TOML file.
 
 - Use `-s NAME=VALUE` for decimal or hexadecimal integers, including an
   individual word such as `-s 'price[2]=0x100'`. Quote brackets in the shell.
+  A [floating-point input](#floating-point-numbers) also takes `-s rate=1.25`.
 - Use `-s NAME=@FILE` for a whole input in guest byte order. The size has to
   match exactly. The file path is relative to your working directory.
 - Overrides apply left to right. To patch a single field of a saved order,
@@ -390,9 +529,12 @@ hold, then assign its results in parallel. `EvalError` distinguishes malformed
 inputs, uncovered paths, missing table entries and exhausted budgets.
 `Fixture::from_bytes` and `Fixture::from_flat` accept in-memory images.
 `Fixture::from_flat_in` also takes the instruction set of flat code.
-For Linux startup, [`Capture::from_bytes`](src/capture.rs) accepts the
-guest executable name, ELF bytes, guest stdin, entry address and startup
-instruction limit. It returns the registers and memory at the entry.
+To start a program, [`Capture::from_bytes`](src/capture.rs) accepts the
+guest executable name, ELF or Mach-O bytes, guest stdin, entry address and
+startup instruction limit. It returns the registers and memory at the entry.
+`Capture::launch_bytes` takes a `Launch` with arguments, variables, files and
+the access to the host as well. `Manifest::environment` has the keys and rules
+of an AArch64 program, and `image.environment()` those of a capture.
 
 ### Control flow in Rust
 
@@ -532,7 +674,10 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --locked --lib -- devirtualize
 ```
 
 The full suite needs the adjacent fixture directories. The last command also
-tests the ES module with Node.js. The optional native and capture checks in
+tests the ES module with Node.js. On a Mac,
+`cargo test --locked --test macos -- --ignored` builds small arm64 and arm64e
+programs with Xcode's compiler and captures them. Some of them run with
+`--host-access`. The optional native and capture checks in
 [DESIGN.md](DESIGN.md#what-the-tests-establish) depend on the host CPU,
 ptrace permissions and the installed libraries. The [project
 guide](../devirt.md#the-rust-crate) records the measurements and assumptions.

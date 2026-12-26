@@ -5,10 +5,11 @@ executes, decodes and lifts. z3 proves. Nothing here needs Python, iced-x86 or
 IDA at run time. Results and limits are in the [guide](../devirt.md#the-rust-crate),
 the sequence of work in the [log](../progress.md).
 
-Pinned: RAX commit `1999684dc1b2b586182e299fc46a5f9a8d252c01` in `../rax4`, used
-in place and not modified, with the features `guest-x86_64`, `guest-arm` and
-`user-linux` and without the default ones. Crate `z3` `=0.25.0` with only the feature `vendored`,
-which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
+Pinned: RAX commit `945cbb7e13c961a64ccf4802cde7c7ae8b9431da` in `../rax4`, used
+in place and not modified, with the features `guest-x86_64`, `guest-arm`,
+`user-linux` and `user-darwin` and without the default ones. Crate `z3` `=0.25.0`
+with only the feature `vendored`, which is Z3 5.4.1, linked statically (`devirt
+z3` prints the version).
 
 ## Rules
 
@@ -27,23 +28,26 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | Module | What it does |
 |---|---|
 | `word` | Operations on words of 1 to 64 bits, as functions on numbers. Evaluation and constant folding use them. The z3 encoding is written a second time in `smt` and tested against them. |
+| [`signature`](src/signature.rs), [`float`](src/float.rs), [`polynomial`](src/polynomial.rs) | The same for the hash that signs pointers (QARMA5), for floating-point numbers of 16, 32 and 64 bits, and for products without carries and the steps of AES. They use integers only and depend on nothing else in the crate, so exported programs contain them as they are, if they need them. |
+| `decimal` | Floating-point numbers and the names of their operations as text. |
+| [`environment`](src/environment.rs) | What an AArch64 program depends on besides registers and memory: its keys, whether the top byte of an address counts, and how atomic accesses have to be aligned. |
 | `micro` | `Micro`, one instruction as a list of `Uop` and a `Flow`. Says everything that SMIR leaves to its reader: the push of CALL, the target of RET, partial registers, undefined results (`Undef`), faults (`Require`), values that must stay fixed (`Pin`), outside values (`External`). `Micro::check` enforces single assignment, widths and definition before use. |
 | `lift` | From SMIR to `Micro`. Refuses what RAX is known to get wrong, including mistakes that its lifter and interpreter share (`Head::shared_mistake`). |
-| [`lift::aarch64`](src/lift/aarch64.rs) | The same for AArch64. [Lanes](src/lift/aarch64/simd.rs) of SIMD registers are computed one by one, and instructions that RAX does not lift are [decoded here](src/lift/aarch64/direct.rs). |
+| [`lift::aarch64`](src/lift/aarch64.rs) | The same for AArch64. [Lanes](src/lift/aarch64/simd.rs) of SIMD registers are computed one by one. Decoded here and not by RAX's lifter are [floating point](src/lift/aarch64/float.rs), [saturation](src/lift/aarch64/saturate.rs), [cryptography](src/lift/aarch64/cipher.rs), [signed pointers](src/lift/aarch64/signing.rs), [exclusive accesses](src/lift/aarch64/exclusive.rs), [system instructions](src/lift/aarch64/system.rs) and [others](src/lift/aarch64/direct.rs) that it leaves out. |
 | `term` | `Graph`, a graph of terms in which equal terms are one node. Children have smaller ids than parents, so every pass over it is a loop. Keeps the bits of each term that are the same for all inputs. |
 | `rules` | Rewrite rules, applied when a term is built. Each has a name, and a test reads the names back from the source and demands proofs for every one of them. |
-| `smt` | Questions to z3 in QF_BV, one context for each. A model is evaluated with `Graph::eval` before it counts. |
-| `mem` | Pages with a number and possibly a term for every byte. |
+| `smt` | Questions to z3 in QF_BV, or in QF_BVFP if there are [floating-point numbers](src/smt/float.rs), one context for each. A model is evaluated with `Graph::eval` before it counts. |
+| `mem` | Pages with a number and possibly a term for every byte. [Distant](src/mem/distant.rs) ranges are read when something first looks at them. |
 | `cpu`, `exec` | The registers as numbers. RAX's direct interpreters for [x86](src/exec/x86.rs) and [AArch64](src/exec/aarch64.rs), one instruction at a time, with their memory accesses. |
 | `machine` | Executes a `Micro` on numbers and terms at once and records what the path depends on. |
 | `lockstep` | Runs a machine beside RAX. After every instruction all registers, flags and accesses must be the same. |
-| `fixture` | A prepared machine state from a declaration and a hash-checked image. Fixed-address ELF for x86-64 and AArch64, [PE](src/fixture/pe.rs) for i386, x86-64 and ARM64, arm64 [Mach-O](src/fixture/macho.rs) and headerless regions share setup and validation. |
+| `fixture` | A prepared machine state from a declaration and a hash-checked image. Fixed-address ELF for x86-64 and AArch64, [PE](src/fixture/pe.rs) for i386, x86-64 and ARM64, arm64 and arm64e [Mach-O](src/fixture/macho.rs) with its [fixups](src/fixture/macho/fixups.rs), and headerless regions share setup and validation. |
 | [`replay`](src/replay.rs) | Checked replay of a prepared fixture with owned results and typed errors. |
 | [`cli`](src/cli/mod.rs) | Argument parsing, fixture lookup, reports and terminal or HTML output for the binary. |
 | `segment` | The effect of a stretch of a program from a state in which some places are variables. |
 | `loops`, `model`, `summary` | Finds the loop of a trace, describes the program by paths from the start and from the head of the loop, and finds closed forms. |
 | `explore` | One run with all inputs as variables, the other side of each of its decisions, and rules that hold on both sides of one. |
-| `general` | Makes a question easier for z3 by replacing products and compared sums with variables. |
+| `general` | Makes a question easier for z3 by replacing products, compared sums and substitutions of AES with variables. |
 | `slice` | Walks a recording backwards, bit by bit, and tests what it kept by running it again. |
 | `divide` | Recognises a multiplication by a reciprocal as a division, with an integer proof. |
 | `formula` | One run with all inputs as variables, table loads kept as lookups and short branches merged, and what it assumes. Tests the result against RAX on other inputs and asks z3 about each assumption. |
@@ -52,7 +56,7 @@ which is Z3 5.4.1, linked statically (`devirt z3` prints the version).
 | [`devirtualize::flow::guest`](src/devirtualize/flow/guest.rs) | Records the seed's guest control flow during checked replay. |
 | `detect` | Finds the primitives and dispatchers of an engine from such a run, by how its calls behave. |
 | `show` | Terms as text. |
-| `capture` | Runs a whole Linux program in RAX up to an address and writes its memory and registers as a fixture. |
+| [`capture`](src/capture.rs) | Runs a whole [Linux](src/capture/linux.rs) or [macOS](src/capture/macos.rs) program in RAX up to an address and writes its memory and registers as a fixture. |
 
 ## Contracts
 
@@ -74,8 +78,8 @@ The Rust API exposes the actual bytes and the named integers separately.
 **Instruction set.** The [PE loader](src/fixture/pe.rs) accepts matching i386
 and PE32 headers or matching AMD64 or ARM64 and PE32+ headers. [Image](src/mem.rs)
 owns the instruction set, so clones and checked replays retain it. An ELF file
-names its processor, a Mach-O file has to be for arm64, and flat images
-default to long mode. [Execution](src/exec.rs) uses RAX compatibility mode
+names its processor, a Mach-O file has to be for arm64 or arm64e, and flat
+images default to long mode. [Execution](src/exec.rs) uses RAX compatibility mode
 for i386, and [translation](src/lift.rs) selects the matching SMIR decoder.
 The same byte can be an increment in i386 and a REX prefix in long mode.
 The machine retains 64-bit lanes in both modes. In i386, memory-indirect
@@ -90,9 +94,10 @@ taken from a manifest, which has `rflags` for x86 and `nzcv` for AArch64. The
 wrong one of the two is an error, as is a register of the other family. Reports
 name the family of AArch64 only, so those for x86 did not change.
 
-**AArch64.** The modelled processor is an ARMv8.2 core with the dot products. It
-has neither pointer authentication nor branch target identification, so their
-hints do nothing. [Execution](src/exec/aarch64.rs) drives RAX's core with a
+**AArch64.** The modelled processor is an ARMv8.2 core with those later
+extensions that RAX has and that are not listed under the [limits](#known-limits).
+It does not check the targets of branches, so BTI does nothing.
+[Execution](src/exec/aarch64.rs) drives RAX's core with a
 memory of its own around RAX's, which records every access. These points are
 settled in the [translation](src/lift/aarch64.rs):
 
@@ -106,15 +111,80 @@ settled in the [translation](src/lift/aarch64.rs):
   branch, so a return is recognised by its encoding.
 - A load or store whose address starts from SP needs a multiple of 16 in it
   (`Fault::StackAlignment`). Atomic and ordered accesses have to be aligned to
-  their size (`Fault::Misaligned`), as before ARMv8.4. A branch to an address
-  that is no multiple of four is `Fault::PcAlignment`.
+  their size (`Fault::Misaligned`), or only to stay within 16 aligned bytes if
+  the environment says so. A branch to an address that is no multiple of four is
+  `Fault::PcAlignment`.
 - There is one thread. Barriers do nothing, an ordered access is a plain one,
   and an atomic operation is a load and a store. CAS always stores: the old value
   if the comparison fails.
+- An exclusive load marks what it read, in a lane of its own, `exclusive`. An
+  exclusive store of the same bytes succeeds as long as the mark is there. A real
+  processor may lose the mark at any time, and a program then tries again, so
+  this leaves out runs that a processor can have. A store to other bytes than the
+  marked ones ends the run (`Fault::ExclusiveMismatch`), because processors may
+  differ there.
+- The system counter is a value from outside, like RDTSC. CNTFRQ_EL0 belongs to
+  the environment. CTR_EL0 and DCZID_EL0 are constants of RAX's processor. DC CVAU
+  and IC IVAU do nothing, because code is always executed as it was written.
+- An operation that saturates says for each lane whether it was limited, and
+  FPSR.QC is the disjunction with what it was. If nobody reads it, it costs
+  nothing.
 - RAX moves SIMD registers byte by byte, and those of a pair in turns. The
   executor joins the bytes to accesses of up to eight in ascending order, which
   is the form that translations have. A gap or a byte that appears twice is an
   error. Accesses of general registers are compared as they are.
+
+**Environment.** An AArch64 program cannot see which keys sign its pointers and
+how strict the processor is about addresses, but its results depend on them. So
+an [`Environment`](src/environment.rs) belongs to the image. It is the same for
+the executor, the translation and the fixups of a file, and does not change
+during a run. An ELF or PE file gets the default one: no keys, no tags, strict
+alignment, so RETAA is RET. A Mach-O file gets the rules of macOS, with all five
+keys for arm64e. For arm64 they are IB, DB and GA, as in RAX. A capture has the
+keys that RAX gave the program. A manifest can say all of this in
+`[environment]`, and what it says is used instead of what the format implies.
+An x86 program has no environment, and a manifest that gives it one is refused.
+
+**Signed pointers.** `Node::Sign` is the hash of a word, a modifier and one of the
+keys. Everything else that an instruction does to a pointer is made of ordinary
+operations on bits. So signing and authenticating the same pointer cancels
+without a rule for it. To z3 the hash can be anything that is the same for the
+same operands, until a model asks for a value. Then the true one is added as a
+fact. A wrong signature is `Fault::BadSignature`, for AUTIA as for BLRAA, because
+RAX and current Apple processors fault at the instruction that authenticates.
+The condition of a run says that the signature is right. The keys of a file on
+its own are the start of the SHA-256 of `devirt ia`, `devirt ib` and so on.
+
+**Files for macOS.** A [Mach-O file](src/fixture/macho.rs) with
+[chained fixups](src/fixture/macho/fixups.rs) gets the pointers that dyld would
+give it at its preferred address. Those of arm64e are signed with the key and the
+modifier that the file names, and with their own address if it asks for that. An
+import has a page of its own from 0x600000000000 on that is not mapped, and the
+image knows its name. A run that needs one ends with that name. An arm64 file
+with the older tables already holds the right pointers into itself. Its imports
+stay as they are in the file and have no name.
+
+**Floating point.** [`float`](src/float.rs) computes each result exactly and
+rounds it once, in all ways that FPCR or an instruction can ask for. Bits 26 to
+19 of FPCR are the `Mode` of an operation. A translation depends on them, so it
+pins those that it uses: a run records that FPCR has these bits, which only
+matters if they depend on the input. The result and the exceptions are two nodes,
+`Float` and `Raised`. The exceptions of all lanes go to FPSR, and vanish from a
+result if it does not read FPSR.
+
+z3's theory of floating-point numbers has one NaN. The [encoding](src/smt/float.rs)
+writes down case by case which NaN a result is. Comparisons, minimum and maximum
+are done on bits. Left open are exceptions, estimates and their steps, FMULX,
+rounding to odd, and all arithmetic that flushes tiny numbers. They get their
+values as facts when a model asks for them. An `Unsat` is right either way. No
+rewrite rule applies to floating-point operations except folding constants. A
+model of z3 counts only after `Graph::eval` agrees, which uses `float` and not z3.
+
+**Polynomials.** `Node::Polynomial` has the two halves of a product without
+carries, and the steps SubBytes and MixColumns of AES with their inverses, on
+columns of 32 bits. The rest of the cryptographic instructions is made of
+ordinary operations. MixColumns could be as well, but a formula with the name of
+the step can be read.
 
 **Machine.** Every number equals RAX's, or the run ends with an error. Nothing
 is promised for a run that is continued after a difference. Every term has that
@@ -405,7 +475,8 @@ input. `devirt slice` makes 16 checks by default. With mistakes planted in short
 random programs, they found every missing bit that 300 checks find, and 99.7
 percent of the missing instructions.
 
-**Captures.** The guest runs in RAX's Linux mode with a time stamp counter that
+**Captures.** The format of the file decides whether RAX runs it as a Linux or as a
+macOS program. A Linux guest has a time stamp counter that
 counts instructions and a fixed seed, so a capture can be repeated byte for byte
 with the same libraries. That does not hold for a program that asks for the time
 of day or for the processor time it has used, or that sets a timeout, because
@@ -422,9 +493,33 @@ stands still during a turn. A turn that cannot be counted, of a forked child or
 of a thread that ends or calls execve in it, is charged as the longest that a
 turn can be. The number of instructions is then an upper bound. A host without
 Linux has no libraries for a guest, so a program has to be linked statically
-there.
+there, or gets its libraries as supplied files.
 
-The [capture API](src/capture.rs) hashes and starts the same owned ELF
+**Captures of macOS programs.** The guest runs in RAX's Darwin mode with the dyld
+and the shared cache of this Mac. Its random numbers have a fixed seed, its clocks
+are the host's, and nothing slides. RAX's scheduler could stop a thread at an
+address only with an exception that the guest would see. So the
+[capture](src/capture/macos.rs) executes the instructions of the program itself,
+on RAX's processors, and looks at each address before. The scheduler gets those
+instructions that need the system, one at a time. What it does not look at is the
+first instruction of a signal handler's trampoline or of a work queue's thread,
+which is in a system library, and everything that a forked child does. The number
+of instructions is an upper bound for a program that had children.
+
+The shared cache has several gigabytes. An image refers to it and reads a page
+when something looks at it, so `run --capture` can go anywhere in it. A snapshot
+has the pages that the program had used, at the end if it was run to its end, and
+notes which others there were. A replay that needs one of those ends with
+`Absent`, and not with a fault that the program would not have had.
+
+With `Access::Host` RAX passes on what the guest asks from the system, so the
+guest shares the process of devirt. If it forks, devirt forks. The child only runs
+the guest and ends like it, and never returns from the capture. Signals to devirt
+are signals to the guest. Its outputs still go to the report, through two files
+without a name that its children inherit. Nothing of this happens unless it was
+asked for, and the command says so on stderr before it starts.
+
+The [capture API](src/capture.rs) hashes and starts the same owned
 bytes whether they come from a file or from memory. The guest sees a
 root-relative executable name derived from the last path component. With
 a piped target that name is `/-`. Programs that inspect their own name
@@ -447,9 +542,10 @@ it only while it solves, so a query of more than `Limits::terms` terms is not pu
 at all, and nothing else is done with it before. `smt::size` is an upper bound of
 the terms that the encoder makes: up to 7 for most operations and 258 for a
 64-bit bit scan, more if a load can fail, and four for each entry of a table that
-is written down. The global `memory_max_size` is only a backstop: when z3 runs
-into that one, the z3 crate panics, every later query of the process fails and it
-may crash.
+is written down, 200 for a floating-point operation, a few for each bit of a
+product without carries, and four tables of 256 entries for SubBytes. The global
+`memory_max_size` is only a backstop: when z3 runs into that one, the z3 crate
+panics, every later query of the process fails and it may crash.
 
 z3 counts the memory of all queries of the process together. So a query waits
 until all that go on hold no more than 2,000,000 terms with it, and queries are
@@ -493,23 +589,36 @@ question must not depend on the machine.
   Within a structured representation, the assignment scheduler limits
   expansion to 2,048 groups per batch and 64 nested levels. A value
   selection can remain a `select` when this budget runs out.
-- A Mach-O file is mapped at its preferred base without dyld, imports or slide.
-  Refused are arm64e, whose pointers are signed, variants of arm64 that are not
-  known, chained fixups, encrypted contents and object files. So are PE files
-  for ARM64EC and ARM64X, and big-endian ELF files.
+- A Mach-O file is mapped at its preferred base without libraries or slide, and
+  its imports have no code. Refused are variants of arm64 that are not known,
+  encrypted contents, object files, the fixups of kernels, firmware and the shared
+  cache, compressed names of imports, and arm64e files from before chained fixups.
+  So are PE files for ARM64EC and ARM64X, and big-endian ELF files.
+- Signatures are those of QARMA5 with keys that are known here. A program that
+  looks at the bits of a signed pointer, or compares them with some that a real
+  Mac made, behaves differently.
 - Not translated on x86: VEX, EVEX and XOP, x87, string instructions, CMPXCHG and
   other atomic read-modify-write operations, SHLD and SHRD on 16 bits in memory
   with a count that may exceed 16, near branches with 66h, MOVSXD without REX.W.
-- Not translated on AArch64: floating-point arithmetic, comparison and
-  conversion, cryptography and polynomial products, operations that saturate and
-  set FPSR.QC, SVE and SME, LDXR and STXR and their pairs, CASP, tagged
-  addresses, pointer authentication outside the hint space (RETAA, BRAA, LDRAA),
-  the wait and event hints, all system registers other than NZCV, FPCR, FPSR and
-  TPIDR_EL0, and all cache and address maintenance. A load or store that changes
-  its base and also moves it has no defined outcome and is refused.
+- Not translated on AArch64: SVE and SME, memory tagging (STG, LDG, IRG, ADDG and
+  the others), SM3 and SM4, the ordered loads and stores of FEAT_LRCPC3, WFE, WFI
+  and their forms with a limit, RNDR, hints without a name, and all system
+  registers other than NZCV, FPCR, FPSR, DIT, TPIDR_EL0, TPIDRRO_EL0, CTR_EL0,
+  DCZID_EL0 and those of the counter. PACGA is refused if its key is not in use.
+- A load or store that changes its base and also moves it has no defined outcome
+  and is refused. So are a pair that loads one register twice, an exclusive store
+  whose status is also its address or data, and encodings in which a reserved bit
+  is set.
+- The modelled processor has no FEAT_AFP. The bits of FPCR that select its rules,
+  AH, FIZ and NEP, do not exist, and a write to them changes nothing. A program
+  that sets them on a newer processor gets other results there.
+- z3 is slow for products, quotients and roots of 64 bits. Questions about them
+  often end as *Unknown*, so the recovery is `guarded` and an assumption stays
+  open. Loops over floating-point numbers are recovered only as far as the
+  questions about them are answered.
 - Code that an AArch64 region has written is executed as it was written. A
-  processor promises that only after DC CVAU, IC IVAU and ISB, and the first two
-  are refused. If a program unpacks itself, capture it behind the unpacking.
+  processor promises that only after DC CVAU, IC IVAU and ISB, and a run does not
+  notice if a program leaves them out.
 - Misaligned accesses do not fault when AC is set. A run ends if POPF sets AC or
   TF, and a fixture cannot start with either.
 - CPUID answers from RAX's profile (signature `0x6F1`). RDTSC and CPUID give
@@ -522,6 +631,10 @@ question must not depend on the machine.
   `capture` stops the threads of the program itself, but not a child that it
   forks, nor a thread that comes to the address from an IRET that sets RF or from
   an instruction that loads SS.
+- RAX's Darwin mode follows private interfaces of macOS, so an update of macOS can
+  break captures. Snapshots stay usable. Programs that need more of the system than
+  RAX has, such as graphical ones, may not start, with or without access to the
+  host.
 
 ## Facts about RAX that the design depends on
 
@@ -548,6 +661,20 @@ Paths are relative to `../rax4/crates`.
   and SUB, and on stores that change their base and store it as well. Only the
   comparison with a processor showed these. The others, such as unprivileged
   loads and stores of pairs, were found with LLVM's disassembler for ARMv8.2.
+- The AArch64 lifter says nothing about rounding, floating-point exceptions and
+  FPSR.QC, and has no cryptography. Those instructions are decoded here, and only
+  the interpreter is used for them.
+- Its processor signs with QARMA5 and faults when authentication fails
+  (`state/src/arm/aarch64/pauth`). The profile for Darwin programs is
+  `apple_arm64_config` (`user/darwin/src/arch.rs`).
+- `DarwinConfig::embedded` with `select_native_runtime` is the closed sandbox with
+  this Mac's libraries. `A64UserCpu::run_observed_pc` shows each address before it
+  is executed, which is how a capture stops.
+- What it presents as a Mac differs from a real one in ways that a program could
+  see. Measured on an M4 Max with macOS 27.3: arm64 programs sign with GA only,
+  while RAX keeps the B keys on for them. Addresses of programs have 47 bits and
+  not 48. CNTFRQ_EL0 is 1 GHz and not 24 MHz. Exclusive accesses can be unaligned
+  within 16 bytes, where RAX and the translation fault.
 - Defects are listed in the findings [F42](../findings.md#f42) and
   [F43](../findings.md#f43).
 
@@ -576,6 +703,15 @@ process, without ptrace, and takes a few seconds. `NATIVE_SEED` and
 env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --test native_aarch64 -- --ignored --nocapture
 ```
 
+The tests of macOS programs need Xcode's command line tools. They build arm64 and
+arm64e programs from `tests/macos/` and also capture programs of the system. Some
+of their own programs run with access to the host, where they fork, start
+`/bin/echo` and look for a directory:
+
+```sh
+env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --test macos -- --ignored
+```
+
 ## What the tests establish
 
 | Test | Statement |
@@ -585,12 +721,17 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --test native_aarch64 -- --ign
 | `lift::tests::every_translation_agrees_with_rax` | Every encoding that is accepted, from four opcode maps with 28 combinations of prefixes, in 24 states each. Undefined results are compared with a second table made from the manual |
 | `lift::tests::terms_predict_other_states` | Terms from one state predict RAX in another on the same path |
 | `lift::tests::planted_mistakes_are_found`, `lockstep::tests::a_replay_finds_planted_mistakes` | The two comparisons notice mistakes that are planted on purpose |
-| [`lift::aarch64::tests`](src/lift/aarch64/tests.rs) | The same three statements for AArch64. The sweep goes through all values of bits 31 to 10 of an instruction, with registers in the others at random, in three states each. More than a million words translate. Each instruction in the [list of families](src/lift/aarch64/families.txt) has to be among them, so support cannot shrink unnoticed |
+| [`lift::aarch64::tests`](src/lift/aarch64/tests.rs) | The same three statements for AArch64. The sweep goes through all values of bits 31 to 10 of an instruction, with registers in the others at random, in three states each, for a Linux and for an arm64e program. The states have numbers at the edges of the formats and signed pointers. More than two million words translate. Each instruction in the [list of families](src/lift/aarch64/families.txt) has to be among them, so support cannot shrink unnoticed |
 | `tests/native.rs` (ignored by default) | Translations against the processor |
-| [`tests/native_aarch64.rs`](tests/native_aarch64.rs) (ignored by default) | The words of that sweep against an AArch64 processor. Run on Apple silicon under macOS |
+| [`tests/native_aarch64.rs`](tests/native_aarch64.rs) (ignored by default) | The words of that sweep against an AArch64 processor, with floating point, saturation, cryptography and exclusive accesses. Run on Apple silicon under macOS. Signatures cannot be compared in this way, because their keys are secret |
+| [`float::tests`](src/float/tests.rs) | Arithmetic and conversions against those of the host, the conversion of all numbers of 16 bits in each way of rounding that FPCR has, ways of rounding that enclose the exact result, and cases for NaNs and exceptions |
+| [`signature`](src/signature.rs), [`environment`](src/environment.rs) | The published example of QARMA5, and hashes and signed addresses against RAX's |
+| [`smt::float::tests`](src/smt/float/tests.rs), `polynomial` | The encodings for z3 against the arithmetic, and FIPS 197 for the steps of AES |
 | [`tests/aarch64.rs`](tests/aarch64.rs) | The [example program](fixtures/aarch64-quote.s) through every command, compared with the price and the digest computed in the test: capture and replay of the snapshot, formula, decisions, slices, detection, recovery with held-out orders, the exported Rust and JavaScript, and a program with a loop |
 | [`capture::aarch64_tests`](src/capture/aarch64_tests.rs), [`detect::aarch64_tests`](src/detect/aarch64_tests.rs) | Small AArch64 programs with signals, breakpoints of their own, threads, children and execve, and calls that return in unusual ways or not at all |
-| [`fixture::macho::tests`](src/fixture/macho/tests.rs) | Mach-O files that are thin, universal or wrong in one point |
+| [`fixture::macho::tests`](src/fixture/macho/tests.rs) | Mach-O files that are thin, universal or wrong in one point, and each format of chained fixups |
+| [`tests/macos.rs`](tests/macos.rs) (ignored by default) | Pointers of this Mac's programs against `dyld_info`, and recovery of a region that signs its pointers |
+| [`tests/macos/captures.rs`](tests/macos/captures.rs) (ignored by default) | A captured program goes on as it does without RAX, with threads, timers, a breakpoint of its own, children and code that it unpacks. What it sees in the sandbox and with access to the host. Snapshots with parts of the libraries |
 | `tests/replay.rs` | Recorded instruction counts and results of six fixtures, and planted faults |
 | [`tests/interface.rs`](tests/interface.rs) | Replay API, input validation, catalog failures, CLI streams, output formats, capture destination checks, short names and ordered overrides |
 | [`tests/workflow.rs`](tests/workflow.rs) | Piped synthetic ELF, PE, Mach-O and flat programs without a catalog, Linux startup from memory, ordered bit checks, observed changes, case failures, precise words, HTML escaping, rejected arguments and clean standalone output |

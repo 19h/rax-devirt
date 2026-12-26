@@ -33,7 +33,6 @@ use crate::lockstep::{Failure, Lockstep};
 use crate::loops::repetition;
 use crate::machine::{InputError, Machine};
 use crate::mem::Denied;
-use crate::micro::External;
 use crate::segment::{Condition, Loc, Segment, SegmentError, State};
 use crate::smt::{self, Answer, Limits};
 use crate::term::{Graph, LeafId, LeafKind, NoRom, TermId};
@@ -734,7 +733,7 @@ pub(crate) fn import(
 
 pub(crate) fn is_cpuid(graph: &Graph, leaf: LeafId) -> bool {
     match graph.leaf_info(leaf).kind {
-        LeafKind::External { what, .. } => !matches!(what, External::TscLo | External::TscHi),
+        LeafKind::External { what, .. } => !what.is_time(),
         _ => false,
     }
 }
@@ -946,6 +945,7 @@ pub(crate) mod tests {
             reg: vec![reg.into()],
             mem: None,
             size: 8,
+            format: None,
             fields: Vec::new(),
         };
         let manifest = Manifest {
@@ -957,6 +957,7 @@ pub(crate) mod tests {
             stop,
             rflags: is_x86.then_some(2),
             nzcv: (!is_x86).then_some(0),
+            environment: None,
             registers: Default::default(),
             map: Vec::new(),
             patch: Vec::new(),

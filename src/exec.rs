@@ -9,7 +9,7 @@
 //! runs from the same state are identical.
 
 use crate::cpu::Cpu;
-use crate::mem::{Image, Isa, PAGE};
+use crate::mem::{Image, Isa, PAGE, Prot};
 use rax::timing::{ClockMode, TimingContext, TimingGuard};
 use rax::user::cpu::x86_64::RESERVED_PHYS;
 use rax::user::mm::{AddressSpace, Mapping, Perms, SpaceConfig};
@@ -51,10 +51,16 @@ enum Guest {
 }
 
 impl Guest {
-    fn new(space: &AddressSpace, isa: Isa) -> Result<Guest, ExecError> {
-        match isa {
-            Isa::I386 | Isa::X86_64 => Ok(Guest::X86(Box::new(x86::Guest::new(space, isa)))),
-            Isa::Aarch64 => Ok(Guest::Aarch64(Box::new(aarch64::Guest::new(space)?))),
+    fn new(space: &AddressSpace, image: &Image) -> Result<Guest, ExecError> {
+        match image.isa() {
+            isa @ (Isa::I386 | Isa::X86_64) => {
+                Ok(Guest::X86(Box::new(x86::Guest::new(space, isa))))
+            }
+            Isa::Aarch64 => {
+                let guest = aarch64::Guest::new(space, image.environment())?;
+
+                Ok(Guest::Aarch64(Box::new(guest)))
+            }
         }
     }
 
@@ -108,16 +114,38 @@ pub struct Executor {
 /// Room for page frames that RAX may use besides those of the image.
 const SPARE_FRAMES: u64 = 64;
 
+/// Most frames for pages of distant memory, each of which gets one when RAX
+/// first looks at it: 1 GiB.
+const DISTANT_FRAMES: u64 = 1 << 18;
+
 impl Executor {
     pub fn new(image: &Image, start: &Cpu) -> Result<Executor, ExecError> {
         let failed = |e: &dyn std::fmt::Display| ExecError::Memory(e.to_string());
         let pages = image.pages();
+        let distant = image.distant_ranges();
+        let distant_pages: u64 = distant
+            .iter()
+            .map(|range| range.pages().count() as u64)
+            .sum();
+        let frames = pages.len() as u64 + distant_pages.min(DISTANT_FRAMES) + SPARE_FRAMES;
         let space = AddressSpace::new(SpaceConfig {
             va_limit: image.isa().family().address_end(),
-            arena_bytes: (pages.len() as u64 + SPARE_FRAMES) * PAGE as u64,
+            arena_bytes: frames * PAGE as u64,
             reserved_phys: RESERVED_PHYS.to_vec(),
         })
         .map_err(|e| failed(&e))?;
+
+        // The pages that the image holds then replace what is there.
+        for range in distant {
+            let mapping = Mapping {
+                backing: range.backing().clone(),
+                ..Mapping::anonymous(permissions(range.prot()))
+            };
+            let first = range.pages().start * PAGE as u64;
+            let length = range.pages().count() as u64 * PAGE as u64;
+            space.map(first, length, mapping).map_err(|e| failed(&e))?;
+        }
+
         // One mapping for each run of neighbouring pages used alike.
         let mut at = 0;
         while at < pages.len() {
@@ -129,13 +157,18 @@ impl Executor {
             {
                 n += 1;
             }
-            let mut perms = Perms::READ;
-            perms.set(Perms::WRITE, prot.write);
-            perms.set(Perms::EXEC, prot.exec);
             space
-                .map(first, (n * PAGE) as u64, Mapping::anonymous(perms))
+                .map(
+                    first,
+                    (n * PAGE) as u64,
+                    Mapping::anonymous(permissions(prot)),
+                )
                 .map_err(|e| failed(&e))?;
             for (addr, _, bytes) in &pages[at..at + n] {
+                if image.is_untouched(bytes) {
+                    continue;
+                }
+
                 space
                     .write_raw(*addr, &bytes[..])
                     .map_err(|e| failed(&format!("{e:?}")))?;
@@ -143,7 +176,7 @@ impl Executor {
             at += n;
         }
         let mut exec = Executor {
-            guest: Guest::new(&space, image.isa())?,
+            guest: Guest::new(&space, image)?,
             space,
             clock: Arc::new(TimingContext::with_mode(ClockMode::Retired)),
             accesses: Vec::new(),
@@ -169,6 +202,12 @@ impl Executor {
 
     pub fn state(&self) -> Cpu {
         self.guest.state()
+    }
+
+    /// True if RAX has its own copy of the page that holds `addr`. It makes one
+    /// of a distant page at the first access.
+    pub(crate) fn has_page(&self, addr: u64) -> bool {
+        self.space.is_resident(addr)
     }
 
     /// Copy guest memory, whatever its protection.
@@ -197,6 +236,14 @@ impl Executor {
             _clock: clock,
         }
     }
+}
+
+fn permissions(prot: Prot) -> Perms {
+    let mut permissions = Perms::READ;
+    permissions.set(Perms::WRITE, prot.write);
+    permissions.set(Perms::EXEC, prot.exec);
+
+    permissions
 }
 
 thread_local! {
@@ -235,10 +282,7 @@ impl Session<'_> {
         let exec = &mut *self.exec;
         let pc = exec.guest.pc();
         exec.accesses.clear();
-        // Some of RAX's arithmetic overflows for unusual operands, and in a
-        // build with overflow checks that is a panic.
-        let step = catch_unwind(AssertUnwindSafe(|| exec.guest.step(pc)));
-        step.map_err(|_| ExecError::Panicked { pc })??;
+        without_panic(pc, || exec.guest.step(pc))?;
         exec.clock
             .advance_retired(1)
             .expect("the clock counts instructions");
@@ -248,10 +292,16 @@ impl Session<'_> {
     }
 }
 
+/// Execute the instruction at `pc`. RAX can panic: arithmetic that overflows
+/// for unusual operands does, in a build with overflow checks.
+#[inline(always)]
+fn without_panic(pc: u64, step: impl FnOnce() -> Result<(), ExecError>) -> Result<(), ExecError> {
+    catch_unwind(AssertUnwindSafe(step)).map_err(|_| ExecError::Panicked { pc })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mem::Prot;
     use crate::micro::{Flag, Reg};
 
     const CODE: u64 = 0x40_0000;
@@ -336,21 +386,24 @@ mod tests {
         }
     }
 
-    /// bts [rcx], rax with the smallest distance there is. RAX computes with it
-    /// in a way that overflows.
+    /// bts [rcx], rax with the smallest distance there is, which is no address.
     #[test]
-    fn a_panic_of_rax_is_an_error() {
+    fn a_distance_outside_the_address_space_is_an_error() {
         let (image, mut cpu) = guest(&[0x48, 0x0f, 0xab, 0x01]);
         cpu.set(Reg::RAX, 1 << 63);
         cpu.set(Reg::RCX, CODE);
         let mut exec = Executor::new(&image, &cpu).unwrap();
         let stopped = exec.start().step().map(|a| a.to_vec());
-        if cfg!(debug_assertions) {
-            let panicked = matches!(stopped, Err(ExecError::Panicked { pc: CODE }));
-            assert!(panicked, "{stopped:?}");
-        } else {
-            assert!(stopped.is_err(), "{stopped:?}");
-        }
+
+        assert!(stopped.is_err(), "{stopped:?}");
+    }
+
+    #[test]
+    fn a_panic_of_rax_is_an_error() {
+        let stopped = without_panic(CODE, || panic!("as an instruction of RAX would"));
+
+        let panicked = matches!(stopped, Err(ExecError::Panicked { pc: CODE }));
+        assert!(panicked, "{stopped:?}");
     }
 
     /// rdtsc; mov ebx, eax; rdtsc: the clock counts instructions, whatever

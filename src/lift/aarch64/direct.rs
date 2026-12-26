@@ -1,15 +1,14 @@
 //! Instructions that are decoded here because RAX does not lift them.
 //!
-//! They are hints, the thread pointer, and SIMD instructions that compilers
-//! use all the time: constants, a lane as a scalar, EXT, SLI, SRI, dot
-//! products and products with one element. The encodings and their meaning are
-//! those of the architecture manual. As for every other instruction, each step
-//! is compared with RAX's interpreter.
+//! They are SIMD instructions that compilers use all the time: constants, a
+//! lane as a scalar, EXT, SLI, SRI, dot products and products with one element.
+//! The encodings and their meaning are those of the architecture manual. As for
+//! every other instruction, each step is compared with RAX's interpreter.
 
 use super::Arm;
 use super::simd::{Long, Shape, Vector};
 use crate::lift::{LiftError, unsupported};
-use crate::micro::{Reg, Tmp};
+use crate::micro::Tmp;
 use crate::word::{BinOp, mask};
 
 /// What a vector constant is used for.
@@ -87,22 +86,11 @@ impl Immediate {
     }
 }
 
-impl Arm {
+impl Arm<'_> {
     /// Translate an instruction that is decoded here. Returns false if it is
     /// not one.
     pub(super) fn direct(&mut self) -> Result<bool, LiftError> {
         let word = self.word;
-
-        if word & 0xffff_f01f == 0xd503_201f {
-            return self.hint();
-        }
-
-        // MRS and MSR of TPIDR_EL0
-        if word & 0xffdf_ffe0 == 0xd51b_d040 {
-            self.thread_pointer();
-
-            return Ok(true);
-        }
 
         if word & 0x9ff8_0c00 == 0x0f00_0400 {
             return self.vector_constant();
@@ -122,10 +110,23 @@ impl Arm {
             return self.concatenated_bytes();
         }
 
-        if word & 0x9fe0_fc00 == 0x0e80_9400 {
+        if word & 0x9fe0_fc00 == 0x0e80_9400 || word & 0xbfe0_fc00 == 0x0e80_9c00 {
             self.dot_product_of_vectors();
 
             return Ok(true);
+        }
+
+        // SUDOT and USDOT with one element.
+        if word & 0xbf40_f400 == 0x0f00_f000 {
+            let is_first_signed = self.field(23, 1) == 0;
+            let factor = self.element(32);
+            self.dot_product_with(factor, [is_first_signed, !is_first_signed]);
+
+            return Ok(true);
+        }
+
+        if word & 0xdfe0_f400 == 0x4e80_a400 {
+            return self.matrix_product();
         }
 
         let is_insertion = matches!(self.field(10, 6), 0b010001 | 0b010101);
@@ -143,18 +144,8 @@ impl Arm {
         Ok(false)
     }
 
-    /// The general register that the lowest bits of the instruction name.
-    fn destination(&self) -> u8 {
-        self.field(0, 5) as u8
-    }
-
-    /// The first source register.
-    fn first_source(&self) -> u8 {
-        self.field(5, 5) as u8
-    }
-
     /// Width of the vectors: 64 bits, or 128 if Q is set.
-    fn vector_width(&self) -> u8 {
+    pub(super) fn vector_width(&self) -> u8 {
         if self.field(30, 1) == 1 { 128 } else { 64 }
     }
 
@@ -167,44 +158,6 @@ impl Arm {
         };
 
         self.set_vector_register(self.destination(), [low, high]);
-    }
-
-    /// Hints that do nothing, among them those of extensions that the
-    /// processor does not have. The others wait for or signal an event.
-    fn hint(&self) -> Result<bool, LiftError> {
-        const NOP: u32 = 0;
-        const YIELD: u32 = 1;
-        const DGH: u32 = 6;
-        const XPACLRI: u32 = 7;
-        const CSDB: u32 = 20;
-
-        match self.field(5, 7) {
-            NOP | YIELD | DGH | XPACLRI | CSDB => Ok(true),
-            // PACIA1716, PACIB1716, AUTIA1716 and AUTIB1716
-            8 | 10 | 12 | 14 => Ok(true),
-            // PACIAZ to AUTIBSP
-            24..=31 => Ok(true),
-            // BTI
-            32 | 34 | 36 | 38 => Ok(true),
-            number => unsupported(format!("hint {number}")),
-        }
-    }
-
-    fn thread_pointer(&mut self) {
-        let is_read = self.field(21, 1) == 1;
-        let register = self.destination();
-
-        if !is_read {
-            let value = self.general(register);
-            self.build.set_lane(Reg::TPIDR_EL0, value);
-
-            return;
-        }
-
-        if register != 31 {
-            let value = self.build.lane(Reg::TPIDR_EL0);
-            self.build.set_lane(Reg::x(register), value);
-        }
     }
 
     /// MOVI, MVNI, ORR and BIC with an immediate, and FMOV of a constant.
@@ -339,19 +292,33 @@ impl Arm {
         Ok(true)
     }
 
-    /// SDOT and UDOT of two vectors.
+    /// SDOT, UDOT and USDOT of two vectors.
     fn dot_product_of_vectors(&mut self) {
         let bits = self.vector_width();
         let factors = self.vector_register(self.field(16, 5) as u8);
         let factors = self.lanes(factors, Shape::filling(32, bits));
+        let is_mixed = self.field(11, 1) == 1;
+        let is_signed = self.field(29, 1) == 0;
+        let signs = if is_mixed {
+            [false, true]
+        } else {
+            [is_signed; 2]
+        };
 
-        self.dot_product(&factors);
+        self.dot_product(&factors, signs);
+    }
+
+    /// The same with the four bytes of `factor` for every lane.
+    fn dot_product_with(&mut self, factor: Tmp, signs: [bool; 2]) {
+        let count = self.vector_width() / 32;
+
+        self.dot_product(&vec![factor; count.into()], signs);
     }
 
     /// Add the products of its four bytes to each 32-bit lane. The second
-    /// factors of a lane are the bytes of one of `factors`.
-    fn dot_product(&mut self, factors: &[Tmp]) {
-        let is_signed = self.field(29, 1) == 0;
+    /// factors of a lane are the bytes of one of `factors`. `signs` says for
+    /// both factors whether they are signed.
+    fn dot_product(&mut self, factors: &[Tmp], signs: [bool; 2]) {
         let shape = Shape::new(32, factors.len() as u8);
         let first = self.vector_register(self.first_source());
         let old = self.vector_register(self.destination());
@@ -359,28 +326,81 @@ impl Arm {
         let mut sums = self.lanes(old, shape);
 
         for ((sum, first), &second) in sums.iter_mut().zip(first).zip(factors) {
-            for lsb in [0, 8, 16, 24] {
-                let [a, b] = [first, second].map(|bytes| {
-                    let byte = self.build.extract(bytes, lsb, 8);
-
-                    self.extend(byte, 32, is_signed)
-                });
-                let product = self.build.bin(BinOp::Mul, a, b);
-                *sum = self.build.bin(BinOp::Add, *sum, product);
-            }
+            *sum = self.with_products_of_bytes(*sum, [first, second], signs);
         }
 
         let result = self.assemble(&sums);
         self.set_vector_register(self.destination(), result);
     }
 
+    /// `sum` and the products of the bytes at the same places in two words.
+    fn with_products_of_bytes(&mut self, sum: Tmp, words: [Tmp; 2], signs: [bool; 2]) -> Tmp {
+        let mut sum = sum;
+
+        for lsb in (0..self.build.width(words[0])).step_by(8) {
+            let [a, b] = [0, 1].map(|n| {
+                let byte = self.build.extract(words[n], lsb, 8);
+
+                self.extend(byte, 32, signs[n])
+            });
+            let product = self.build.bin(BinOp::Mul, a, b);
+            sum = self.build.bin(BinOp::Add, sum, product);
+        }
+
+        sum
+    }
+
+    /// SMMLA, UMMLA and USMMLA: the product of two matrices, which is added to
+    /// a third one. The factors have two rows of eight bytes, the result has
+    /// two rows of two words.
+    fn matrix_product(&mut self) -> Result<bool, LiftError> {
+        let is_mixed = self.field(11, 1) == 1;
+        let is_signed = self.field(29, 1) == 0;
+
+        if is_mixed && !is_signed {
+            return unsupported("a reserved product of matrices");
+        }
+
+        let signs = if is_mixed {
+            [false, true]
+        } else {
+            [is_signed; 2]
+        };
+        let rows = self.vector_register(self.first_source());
+        let columns = self.vector_register(self.field(16, 5) as u8);
+        let old = self.vector_register(self.destination());
+        let mut sums = self.lanes(old, Shape::new(32, 4));
+
+        for (n, sum) in sums.iter_mut().enumerate() {
+            *sum = self.with_products_of_bytes(*sum, [rows[n / 2], columns[n % 2]], signs);
+        }
+
+        let result = self.assemble(&sums);
+        self.set_vector_register(self.destination(), result);
+
+        Ok(true)
+    }
+
+    /// The lane that an instruction names as its second factor. If it has 16
+    /// bits, it is in one of the first 16 registers.
+    pub(super) fn element(&mut self, width: u8) -> Tmp {
+        let (low, middle, high) = (self.field(21, 1), self.field(20, 1), self.field(11, 1));
+        let (index, register) = if width == 16 {
+            (high << 2 | low << 1 | middle, self.field(16, 4))
+        } else {
+            (high << 1 | low, self.field(16, 5))
+        };
+        let factors = self.vector_register(register as u8);
+
+        self.lanes(factors, Shape::filling(width, 128))[index as usize]
+    }
+
     /// Integer products of every lane with one lane of another register.
     fn product_with_element(&mut self) -> Result<bool, LiftError> {
         let bits = self.vector_width();
-        let (low, middle, high) = (self.field(21, 1), self.field(20, 1), self.field(11, 1));
-        let (width, element, register) = match self.field(22, 2) {
-            0b01 => (16, high << 2 | low << 1 | middle, self.field(16, 4)),
-            0b10 => (32, high << 1 | low, self.field(16, 5)),
+        let width = match self.field(22, 2) {
+            0b01 => 16,
+            0b10 => 32,
             _ => return unsupported("a product with an element that is no integer"),
         };
         let is_signed = self.field(29, 1) == 0;
@@ -388,12 +408,11 @@ impl Arm {
 
         let first = self.vector_register(self.first_source());
         let old = self.vector_register(self.destination());
-        let factors = self.vector_register(register as u8);
-        let factor = self.lanes(factors, Shape::filling(width, 128))[element as usize];
+        let factor = self.element(width);
         let is_dot_product = self.field(12, 4) == 0b1110 && width == 32;
 
         if is_dot_product {
-            self.dot_product(&vec![factor; usize::from(bits / width)]);
+            self.dot_product_with(factor, [is_signed; 2]);
 
             return Ok(true);
         }
@@ -419,7 +438,7 @@ impl Arm {
             (0b1000, true) => None,
             (0b0000, false) => Some(BinOp::Add),
             (0b0100, false) => Some(BinOp::Sub),
-            _ => return unsupported("a product with an element that saturates or is no integer"),
+            _ => return unsupported("a reserved product with an element"),
         };
         let shape = Shape::filling(width, bits);
         let result = self.zip(shape, first, old, |arm, lane, old| {

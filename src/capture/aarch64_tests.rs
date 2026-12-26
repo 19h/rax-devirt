@@ -1,9 +1,11 @@
 //! Captures of AArch64 programs. Each has a counterpart among the x86 tests,
 //! except for those about the clock and about breakpoints.
 
-use super::tests::{ENTRY, capture_in};
+use super::tests::{ENTRY, capture_in, guest};
 use super::*;
+use crate::capture::{Capture, to_elf};
 use crate::fixture::load_elf;
+use crate::mem::{PAGE, Prot};
 use crate::micro::Reg;
 use rax::user::linux::embedding::PID;
 use rax::user::linux::signal::{SIGALRM, SIGCHLD, SIGSEGV, SIGUSR1};
@@ -230,7 +232,7 @@ fn the_first_visit_is_captured_and_the_program_goes_on() {
         (0x40_000c, 7, 3, 0x40_000c, 10),
         (0x40_0014, 21, 0, 0x40_000c, 32),
     ] {
-        let capture = capture("calls", &calls(), at).unwrap();
+        let mut capture = capture("calls", &calls(), at).unwrap();
 
         let cpu = &capture.cpu;
         assert_eq!((cpu.family, cpu.pc), (Family::Aarch64, at));
@@ -240,7 +242,7 @@ fn the_first_visit_is_captured_and_the_program_goes_on() {
         assert_eq!(capture.image.isa(), Isa::Aarch64);
 
         // Nothing is left of the stop.
-        let thread = &capture.process.threads[0];
+        let thread = &guest(&mut capture).process.threads[0];
         assert_eq!(thread.fault, FaultState::default());
         assert!(!thread.sigpending);
         assert_eq!(capture.finish().unwrap().status, "exit code 21");
@@ -513,9 +515,10 @@ fn a_program_that_waits_forever() {
 
     // The same after a capture.
     let mut capture = capture("waits", &program, ENTRY).unwrap();
-    let clock = Arc::clone(&capture.meter.clock);
+    let Guest { process, meter, .. } = guest(&mut capture);
+    let clock = Arc::clone(&meter.clock);
     let _clock = clock.enter();
-    let ended = capture.meter.run_to_end(&mut capture.process, patience);
+    let ended = meter.run_to_end(process, patience);
 
     let waited = matches!(&ended, Err(CaptureError::Endless(t)) if *t >= patience);
     assert!(waited, "{ended:?}");

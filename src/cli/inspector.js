@@ -43,6 +43,23 @@ function createInspector(panel, send, format) {
     DivRS: 'Signed remainder'
   };
 
+  // AddProduct on Double reads Floating-point add product · double.
+  function floatTitle([mode, name, format]) {
+    const words = name.replace(/([A-Z])/g, ' $1').toLowerCase();
+    const special = mode === 0 ? '' : ' · mode ' + mode;
+
+    return 'Floating-point' + words + ' · ' + format.toLowerCase() + special;
+  }
+
+  const polynomialTitles = {
+    CarrylessProduct: 'Product without carries',
+    CarrylessProductHigh: 'High half of product without carries',
+    AesSubstitute: 'AES SubBytes',
+    AesInverseSubstitute: 'AES inverse SubBytes',
+    AesMix: 'AES MixColumns',
+    AesInverseMix: 'AES inverse MixColumns'
+  };
+
   function operation(node) {
     const [width, extra] = node.args;
 
@@ -61,6 +78,14 @@ function createInspector(panel, send, format) {
         return 'Sign extend · ' + extra + ' to ' + width + ' bits';
       case 'Divide':
         return 'Divide by ' + format(BigInt(width));
+      case 'Sign':
+        return 'Signature hash · key ' + node.args[2];
+      case 'Float':
+        return floatTitle(node.args);
+      case 'Raised':
+        return 'Exceptions of ' + floatTitle(node.args);
+      case 'Polynomial':
+        return polynomialTitles[extra] + ' · ' + width + (width === 1 ? ' bit' : ' bits');
       default:
         return titles[node.operation] + ' · ' + width + (width === 1 ? ' bit' : ' bits');
     }
@@ -85,6 +110,15 @@ function createInspector(panel, send, format) {
       case 'DivQS':
       case 'DivRS':
         return ['High', 'Low', 'Divisor'];
+      case 'Sign':
+        return ['Data', 'Modifier'];
+      case 'Float':
+      case 'Raised':
+        if (node.operands.length === 3) {
+          return ['Addend', 'Factor', 'Factor'];
+        }
+
+        return node.operands.length === 1 ? ['Source'] : ['Left', 'Right'];
       default:
         return node.operands.length === 1 ? ['Source'] : ['Left', 'Right'];
     }

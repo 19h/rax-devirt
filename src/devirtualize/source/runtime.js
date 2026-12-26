@@ -118,7 +118,7 @@ function divide(kind, width) {
 
 // Specialize one function per distinct operation. Only indices, counts
 // and bit widths use Number. All guest arithmetic uses BigInt.
-function operator([kind, width, extra], lookup) {
+function operator([kind, width, extra, format], lookup) {
   if (kind === 'Input' || kind === 'Constant') {
     return kind;
   }
@@ -160,6 +160,10 @@ function operator([kind, width, extra], lookup) {
     case 'DivQS':
     case 'DivRS':
       return divide(kind, width);
+    case 'Sign': return signature(bits, BigInt(extra));
+    case 'Float': return floating(extra, format, width).value;
+    case 'Raised': return floating(extra, format, width).raised;
+    case 'Polynomial': return polynomial(extra, width);
     default:
       throw new Error('Unsupported word operation ' + kind);
   }
@@ -282,6 +286,7 @@ function createProgram(schema, plan) {
   const words = list => Object.freeze(list.map(word => Object.freeze({
     name: word.name,
     bits: word.bits,
+    format: word.format,
     min: BigInt(word.min),
     max: BigInt(word.max)
   })));

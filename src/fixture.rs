@@ -10,10 +10,14 @@
 mod macho;
 mod pe;
 
-pub use macho::load_macho;
+pub(crate) use macho::is_macho;
+pub use macho::{load_macho, load_macho_for};
 pub use pe::load_pe;
 
 use crate::cpu::Cpu;
+use crate::decimal;
+use crate::environment::Environment;
+use crate::float::Format;
 use crate::machine::{InputError, Machine};
 use crate::mem::{Denied, Image, Isa, PAGE, Prot};
 use crate::micro::{Family, Flag, Reg};
@@ -21,7 +25,8 @@ use crate::term::TermId;
 use crate::word;
 use goblin::elf::header::{EM_AARCH64, EM_X86_64};
 use goblin::pe::header::{COFF_MACHINE_ARM64, COFF_MACHINE_X86, COFF_MACHINE_X86_64};
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -57,6 +62,9 @@ pub struct Manifest {
     /// Initial N, Z, C and V at their positions in PSTATE, which are bits 31 to
     /// 28. An AArch64 region needs them.
     pub nzcv: Option<u64>,
+    /// The rules that the system sets for an AArch64 program. Without them, the
+    /// format of the image decides, see [`environment`].
+    pub environment: Option<Environment>,
     /// Initial registers by name. Every other register is 0.
     #[serde(default)]
     pub registers: BTreeMap<String, u64>,
@@ -102,9 +110,22 @@ pub struct Place {
     pub mem: Option<u64>,
     /// Size in bytes. More than 8 is only possible in memory.
     pub size: u64,
+    /// What the words of the place hold if they are floating-point numbers:
+    /// `f16`, `bf16`, `f32` or `f64`. This only decides how they are written.
+    #[serde(default, deserialize_with = "float_format")]
+    pub format: Option<Format>,
     /// Names for words of a place in memory.
     #[serde(default, rename = "field")]
     pub fields: Vec<Field>,
+}
+
+fn float_format<'de, D: Deserializer<'de>>(source: D) -> Result<Option<Format>, D::Error> {
+    let name = String::deserialize(source)?;
+    let Some(format) = decimal::format_named(&name) else {
+        return Err(D::Error::unknown_variant(&name, &decimal::FORMAT_NAMES));
+    };
+
+    Ok(Some(format))
 }
 
 /// A name for a word of eight bytes, or for several at equal distances. They
@@ -137,6 +158,8 @@ pub struct Word {
     pub name: String,
     /// Width in bits: 64, or less in a register or at the end of the place.
     pub width: u8,
+    /// See [`Place::format`].
+    pub format: Option<Format>,
     /// See [`Field::min`].
     pub min: u64,
     pub max: u64,
@@ -151,11 +174,15 @@ pub struct Word {
 const POSSIBLE_FLAGS: u64 = Flag::RFLAGS_MASK | 1 << 1 | 1 << 9 | 3 << 12 | 1 << 14 | 1 << 21;
 
 /// The bits of FPCR that RAX and the translations keep. Those that make
-/// floating-point exceptions trap are not among them.
-const FPCR_BITS: u64 = 0x07c8_0007;
+/// floating-point exceptions trap are not among them, and neither are those of
+/// FEAT_AFP, which select other rules for NaNs and tiny numbers.
+const FPCR_BITS: u64 = 0x07c8_0000;
 
 /// The bits of FPSR that RAX and the translations keep.
 const FPSR_BITS: u64 = 0xf800_009f;
+
+/// The only bit of DIT.
+const DIT_BITS: u64 = 1 << 24;
 
 /// A fixture that is ready to run.
 #[derive(Clone)]
@@ -185,6 +212,16 @@ impl Manifest {
     /// Call [`Self::validate_layout`] first when using a new declaration.
     pub fn check_word(&self, name: &str, value: u64) -> Result<(), String> {
         self.word_target(name, value).map(|_| ())
+    }
+
+    /// How the input or word with this name holds a floating-point number.
+    /// `None` if it does not, or if there is none with the name.
+    pub fn word_format(&self, name: &str) -> Option<Format> {
+        self.input
+            .iter()
+            .flat_map(Place::words)
+            .find(|word| word.name == name)?
+            .format
     }
 
     fn word_target(&self, name: &str, value: u64) -> Result<WordTarget, String> {
@@ -335,19 +372,24 @@ impl Fixture {
     }
 
     /// Prepare a region from the bytes of an ELF file, a PE file or a Mach-O
-    /// file, see [`load_elf`], [`load_pe`] and [`load_macho`]. This includes
+    /// file, see [`load_elf`], [`load_pe`] and [`load_macho_for`]. This includes
     /// Linux captures held in memory. Hash and setup validation are the same as
     /// for a file-backed fixture. The path is used in diagnostics.
     pub fn from_bytes(manifest: Manifest, path: &Path, bytes: &[u8]) -> Result<Self, FixtureError> {
-        let loader = if bytes.starts_with(b"MZ") {
-            load_pe
-        } else if macho::is_macho(bytes) {
-            load_macho
-        } else {
-            load_elf
-        };
+        let environment = manifest
+            .environment
+            .clone()
+            .unwrap_or_else(|| environment(bytes));
 
-        Self::prepare(manifest, path, bytes, loader)
+        Self::prepare(manifest, path, bytes, |bytes| {
+            if bytes.starts_with(b"MZ") {
+                load_pe(bytes)
+            } else if macho::is_macho(bytes) {
+                load_macho_for(bytes, &environment)
+            } else {
+                load_elf(bytes)
+            }
+        })
     }
 
     /// Place raw, headerless x86-64 code at a caller-supplied address.
@@ -393,12 +435,32 @@ impl Fixture {
             return Err(invalid(&image_path, what));
         }
 
-        let mut image = load(bytes).map_err(|what| invalid(&image_path, what))?;
+        let image = load(bytes).map_err(|what| invalid(&image_path, what))?;
 
+        Self::from_image(manifest, path, image)
+    }
+
+    /// Prepare a region in memory that is there already, such as that of a
+    /// [capture](crate::capture). The memory can be more than a file would hold.
+    /// So the hash in the manifest is not compared with anything, and only
+    /// reports show it. The path is used in diagnostics.
+    pub fn from_image(
+        manifest: Manifest,
+        path: &Path,
+        mut image: Image,
+    ) -> Result<Self, FixtureError> {
         let isa = image.isa();
         manifest
             .check_boundaries(isa)
             .map_err(|what| invalid(path, what))?;
+
+        if let Some(environment) = &manifest.environment {
+            if isa.family() != Family::Aarch64 {
+                return Err(invalid(path, "only an AArch64 region has an environment"));
+            }
+
+            image.set_environment(environment.clone());
+        }
 
         for region in &manifest.map {
             image
@@ -665,8 +727,21 @@ impl Place {
                 check_register(image.isa(), register, self.size)?;
             }
 
-            if matches!(register, Reg::FPCR | Reg::FPSR) {
+            if possible_bits(register).is_some() || register == Reg::EXCLUSIVE {
                 return Err(format!("{name:?} is in {register}, a control register"));
+            }
+        }
+
+        // Every word has to be one number.
+        if let Some(format) = self.format {
+            let bytes = u64::from(format.width() / 8);
+            let is_array = format == Format::Double && self.size.is_multiple_of(bytes);
+
+            if self.size != bytes && !is_array {
+                let format = decimal::format_name(format);
+                let size = self.size;
+
+                return Err(format!("{name:?} has {size} bytes, not one {format}"));
             }
         }
 
@@ -746,6 +821,7 @@ impl Place {
             return vec![Word {
                 name: self.name.clone(),
                 width,
+                format: self.format,
                 min: 0,
                 max: word::mask(width),
             }];
@@ -763,6 +839,7 @@ impl Place {
             out.push(Word {
                 name,
                 width: 8 * n as u8,
+                format: self.format,
                 min: 0,
                 max: word::mask(8 * n as u8),
             });
@@ -831,12 +908,20 @@ fn check_register(isa: Isa, reg: Reg, bytes: u64) -> Result<(), String> {
     }
 }
 
-/// The control registers have no other bits, so a program could not see them.
+/// The bits of a register that decides how instructions work. It has no others,
+/// so a program could not see them. `None` for a register with data.
+fn possible_bits(reg: Reg) -> Option<u64> {
+    match reg {
+        Reg::FPCR => Some(FPCR_BITS),
+        Reg::FPSR => Some(FPSR_BITS),
+        Reg::DIT => Some(DIT_BITS),
+        _ => None,
+    }
+}
+
 fn check_control_bits(reg: Reg, value: u64) -> Result<(), String> {
-    let possible = match reg {
-        Reg::FPCR => FPCR_BITS,
-        Reg::FPSR => FPSR_BITS,
-        _ => return Ok(()),
+    let Some(possible) = possible_bits(reg) else {
+        return Ok(());
     };
     let bad = value & !possible;
 
@@ -905,6 +990,22 @@ pub fn processor(bytes: &[u8]) -> Option<Family> {
     None
 }
 
+/// The rules that a program in this image gets if its manifest has none: those
+/// of macOS for a Mach-O file, and otherwise the default. The code of x86 has no
+/// use for them.
+pub fn environment(bytes: &[u8]) -> Environment {
+    if macho::is_macho(bytes) {
+        return macho::environment(bytes);
+    }
+
+    Environment::default()
+}
+
+/// The type of a program header that names memory which a snapshot of a program
+/// leaves out, see [`to_elf`](crate::capture::to_elf). It is one of those that
+/// ELF gives to operating systems, and no file but a snapshot has it.
+pub(crate) const PT_LEFT_OUT: u32 = 0x6465_7669;
+
 /// Map the loadable segments of an ELF file at their addresses.
 ///
 /// The parts of a page that no segment covers read as 0. The dynamic section,
@@ -917,6 +1018,19 @@ pub fn load_elf(bytes: &[u8]) -> Result<Image, String> {
         _ => return Err("not an x86-64 or little-endian AArch64 ELF file".into()),
     };
     let mut image = Image::for_isa(isa);
+    let mut absent = Vec::new();
+
+    for ph in &elf.program_headers {
+        if ph.p_type == PT_LEFT_OUT {
+            let end = ph.p_vaddr.saturating_add(ph.p_memsz);
+            absent.push(ph.p_vaddr..end);
+        }
+    }
+
+    image
+        .set_absent(absent)
+        .map_err(|e| format!("bad range that is left out: {e}"))?;
+
     for ph in &elf.program_headers {
         if ph.p_type != goblin::elf::program_header::PT_LOAD || ph.p_memsz == 0 {
             continue;
@@ -1082,6 +1196,7 @@ mod tests {
             reg: reg.iter().map(|r| r.to_string()).collect(),
             mem,
             size,
+            format: None,
             fields: Vec::new(),
         };
         for good in [
@@ -1101,6 +1216,37 @@ mod tests {
             place(&[], Some(u64::MAX), 2),
         ] {
             assert!(bad.check(None, Some(&image)).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A format has to fit every word. An array in memory consists of doubles,
+    /// because its words have eight bytes.
+    #[test]
+    fn places_can_hold_floating_point_numbers() {
+        let mut image = Image::for_isa(Isa::Aarch64);
+        image.map_zero(0x100_0000, PAGE as u64, Prot::DATA);
+        let place = |size: u64, format: &str| -> Result<Place, String> {
+            let start = "name = \"p\"\nmem = 0x1000000";
+            let text = format!("{start}\nsize = {size}\nformat = \"{format}\"");
+            let place: Place = toml::from_str(&text).map_err(|e| e.to_string())?;
+            place.check(None, Some(&image))?;
+
+            Ok(place)
+        };
+
+        for (size, format, expected) in [
+            (2, "f16", Format::Half),
+            (2, "bf16", Format::Brain),
+            (4, "f32", Format::Single),
+            (8, "f64", Format::Double),
+            (24, "f64", Format::Double),
+        ] {
+            let words = place(size, format).unwrap().words();
+            assert!(words.iter().all(|word| word.format == Some(expected)));
+        }
+
+        for (size, format) in [(8, "f32"), (4, "f64"), (12, "f64"), (4, "f16"), (8, "f80")] {
+            assert!(place(size, format).is_err(), "{size} bytes of {format}");
         }
     }
 
@@ -1242,10 +1388,26 @@ mod tests {
             }
         }
         // They decide how instructions work, so they are no data.
-        for reg in ["fpcr", "fpsr"] {
+        for reg in ["fpcr", "fpsr", "dit", "exclusive"] {
             let text = format!("{AARCH64}\n{}", place("output", reg));
             refused(EM_AARCH64, &text, "control register");
         }
+        for (reg, value) in [("fpcr", 1 << 8), ("fpsr", 1 << 5), ("dit", 1)] {
+            let text = format!("{AARCH64}\n[registers]\n{reg} = {value}");
+            refused(EM_AARCH64, &text, &format!("{value:#x}"));
+        }
+
+        let keys = "ia = \"00112233445566778899aabbccddeeff\"";
+        let rules = format!("[environment]\nignores_top_byte = true\n[environment.keys]\n{keys}");
+        let fixture = prepare(EM_AARCH64, &format!("{AARCH64}\n{rules}")).unwrap();
+        let environment = fixture.image.environment();
+        assert!(environment.ignores_top_byte);
+        assert_eq!(environment.keys.len(), 1);
+        assert_eq!(
+            prepare(EM_AARCH64, AARCH64).unwrap().image.environment(),
+            &Environment::default()
+        );
+        refused(EM_X86_64, &format!("{X86}\n{rules}"), "environment");
 
         for boundaries in [[0x40_0002, 0x40_0004], [0x40_0000, 0x40_0003]] {
             let error = region_for(EM_AARCH64, boundaries, AARCH64).err().unwrap();

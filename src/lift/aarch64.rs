@@ -5,15 +5,20 @@
 //! does not borrow, that a write of 32 bits clears the upper half of a
 //! register, how an address has to be aligned, and which indirect branch is a
 //! return. The encodings that RAX does not lift but programs need are decoded
-//! in [`direct`] and [`transfer`]. Arithmetic on lanes is in [`simd`].
+//! in [`direct`], [`exclusive`], [`signing`], [`system`] and [`transfer`]. Those
+//! of floating point are in [`float`], those of cryptography in [`cipher`], and
+//! those that saturate in [`saturate`]. Arithmetic on lanes is in [`simd`].
 //!
-//! Everything else is an error. That includes floating point, cryptography,
-//! operations that saturate and set FPSR.QC, exclusive pairs, pointer
-//! authentication outside the hint space, and all system registers other than
-//! NZCV, FPCR, FPSR and TPIDR_EL0.
+//! Everything else is an error. That includes SVE, SME and memory tagging.
 
+mod cipher;
 mod direct;
+mod exclusive;
+mod float;
+mod saturate;
+mod signing;
 mod simd;
+mod system;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -21,6 +26,7 @@ mod transfer;
 use super::{
     Build, FlagNow, LiftError, bits, is_plain, operation_name, size, unsupported, updates,
 };
+use crate::environment::Environment;
 use crate::machine::MAX_TMPS;
 use crate::mem::Isa;
 use crate::micro::{Fault, Flag, Flow, Micro, Reg, Tmp, Transfer, Uop};
@@ -35,8 +41,12 @@ use simd::Vector;
 /// Bytes of every instruction.
 const LENGTH: u8 = 4;
 
-/// Translate the instruction at `pc`.
-pub(super) fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
+/// Translate the instruction at `pc` for a program with this environment.
+pub(super) fn translate(
+    environment: &Environment,
+    pc: u64,
+    code: &[u8],
+) -> Result<Micro, LiftError> {
     let Some(word) = code.first_chunk::<4>() else {
         return Err(LiftError::NoCode);
     };
@@ -52,6 +62,7 @@ pub(super) fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
             next: pc.wrapping_add(u64::from(LENGTH)),
             ..Build::default()
         },
+        environment,
         word: u32::from_le_bytes(*word),
         vectors: Vec::new(),
     };
@@ -71,8 +82,9 @@ pub(super) fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
 }
 
 /// A translation under construction.
-struct Arm {
+struct Arm<'a> {
     build: Build,
+    environment: &'a Environment,
     word: u32,
     /// SMIR's temporaries that hold a vector, by number.
     vectors: Vec<(u32, Vector)>,
@@ -95,10 +107,20 @@ enum Accumulate {
 }
 
 /// Reading and writing what an instruction names.
-impl Arm {
+impl Arm<'_> {
     /// Bits `lo .. lo + count` of the instruction.
     fn field(&self, lo: u32, count: u32) -> u32 {
         self.word >> lo & ((1 << count) - 1)
+    }
+
+    /// The register that the lowest bits of the instruction name.
+    fn destination(&self) -> u8 {
+        self.field(0, 5) as u8
+    }
+
+    /// The first source register.
+    fn first_source(&self) -> u8 {
+        self.field(5, 5) as u8
     }
 
     /// General register `n`, where 31 is the zero register.
@@ -108,6 +130,15 @@ impl Arm {
         }
 
         self.build.lane(Reg::x(n))
+    }
+
+    /// Replace general register `n`. A narrow value clears the upper half, and
+    /// a write to the zero register has no effect.
+    fn set_general(&mut self, n: u8, value: Tmp) {
+        if n != 31 {
+            let value = self.build.zext(value, 64);
+            self.build.set_lane(Reg::x(n), value);
+        }
     }
 
     /// The register that an address starts from, where 31 is the stack pointer.
@@ -257,7 +288,7 @@ fn register(reg: ArmReg) -> Result<Reg, LiftError> {
 }
 
 /// Condition flags.
-impl Arm {
+impl Arm<'_> {
     /// A flag as it is now. The instruction may have changed it already.
     fn flag(&mut self, flag: Flag) -> Tmp {
         let build = &mut self.build;
@@ -389,9 +420,21 @@ impl Arm {
 }
 
 /// The instruction as a whole.
-impl Arm {
+impl Arm<'_> {
     fn instruction(&mut self, code: &[u8]) -> Result<(Flow, bool), LiftError> {
-        if self.direct()? || self.vector_transfer()? {
+        if let Some(flow) = self.signing()? {
+            return Ok(flow);
+        }
+
+        let is_done = self.float()?
+            || self.cryptographic()?
+            || self.saturating()?
+            || self.direct()?
+            || self.vector_transfer()?
+            || self.system()?
+            || self.exclusive()?;
+
+        if is_done {
             return Ok((Flow::Next, false));
         }
 
@@ -434,10 +477,10 @@ impl Arm {
             return unsupported("an addition to a tagged address");
         }
 
-        // CLREX, DSB, DMB and ISB are the only ones without a register that are
-        // left here. Hints are decoded before.
+        // DSB, DMB and ISB are the only ones without a register that are left
+        // here. The others are decoded before.
         let is_barrier = self.word & 0xffff_f01f == 0xd503_301f;
-        let is_known_barrier = is_barrier && matches!(self.field(5, 3), 2 | 4..=6);
+        let is_known_barrier = is_barrier && matches!(self.field(5, 3), 4..=6);
 
         if self.word & 0xfff8_0000 == 0xd500_0000 && !is_known_barrier {
             return unsupported("a barrier or change of the processor state");
@@ -564,14 +607,13 @@ impl Arm {
 }
 
 /// The operations of SMIR on general registers and memory.
-impl Arm {
+impl Arm<'_> {
     fn op(&mut self, op: &SmirOp) -> Result<(), LiftError> {
         use OpKind as K;
 
         match &op.kind {
-            // One thread sees its own accesses in order, and nothing here
-            // takes part in an exclusive pair.
-            K::Nop | K::SpinHint | K::Fence { .. } | K::ClearExclusive => Ok(()),
+            // One thread sees its own accesses in order.
+            K::Nop | K::SpinHint | K::Fence { .. } => Ok(()),
 
             K::Add {
                 dst,
@@ -913,7 +955,7 @@ impl Arm {
                 sign,
             } => {
                 let addr = self.address(addr)?;
-                let loaded = self.build.load(addr, size(*width)?);
+                let loaded = self.load(addr, size(*width)?);
                 let value = if *sign == SignExtend::Sign {
                     self.build.sext(loaded, 64)
                 } else {
@@ -924,7 +966,7 @@ impl Arm {
             K::Store { src, addr, width } => {
                 let value = self.read(*src, 8 * size(*width)?)?;
                 let addr = self.address(addr)?;
-                self.build.store(addr, value);
+                self.store(addr, value);
 
                 Ok(())
             }
@@ -945,7 +987,7 @@ impl Arm {
                 dst, addr, width, ..
             } => {
                 let addr = self.atomic_address(addr, *width)?;
-                let value = self.build.load(addr, size(*width)?);
+                let value = self.load(addr, size(*width)?);
                 self.write(*dst, value)
             }
             K::AtomicStore {
@@ -953,7 +995,7 @@ impl Arm {
             } => {
                 let addr = self.atomic_address(addr, *width)?;
                 let value = self.read(*src, 8 * size(*width)?)?;
-                self.build.store(addr, value);
+                self.store(addr, value);
 
                 Ok(())
             }
@@ -967,9 +1009,9 @@ impl Arm {
             } => {
                 let addr = self.atomic_address(addr, *width)?;
                 let operand = self.read(*src, 8 * size(*width)?)?;
-                let old = self.build.load(addr, size(*width)?);
+                let old = self.load(addr, size(*width)?);
                 let new = self.atomic_result(*op, old, operand)?;
-                self.build.store(addr, new);
+                self.store(addr, new);
                 self.write(*dst, old)
             }
             K::Cas {
@@ -985,13 +1027,13 @@ impl Arm {
                 let w = 8 * size(*width)?;
                 let expected = self.read(*expected, w)?;
                 let new = self.read(*new_val, w)?;
-                let old = self.build.load(addr, size(*width)?);
+                let old = self.load(addr, size(*width)?);
                 let is_equal = self.build.bin(BinOp::Eq, old, expected);
 
                 // The executor writes the old value back if they differ, which
                 // the architecture allows.
                 let stored = self.build.ter(TerOp::Ite, is_equal, new, old);
-                self.build.store(addr, stored);
+                self.store(addr, stored);
                 self.write(*dst, old)?;
                 self.write(*success, is_equal)
             }
@@ -1197,13 +1239,57 @@ impl Arm {
         self.build.bin(BinOp::Add, address, offset)
     }
 
+    /// Load `bytes` bytes through `address`.
+    fn load(&mut self, address: Tmp, bytes: u8) -> Tmp {
+        let address = self.data_address(address);
+
+        self.build.load(address, bytes)
+    }
+
+    /// Store `value` through `address`.
+    fn store(&mut self, address: Tmp, value: Tmp) {
+        let address = self.data_address(address);
+        self.build.store(address, value);
+    }
+
+    /// The part of `address` that a load or store looks at.
+    fn data_address(&mut self, address: Tmp) -> Tmp {
+        if !self.environment.ignores_top_byte {
+            return address;
+        }
+
+        let used = self.build.extract(address, 0, 56);
+
+        self.build.zext(used, 64)
+    }
+
     /// The address of an atomic or ordered access, which has to be aligned.
     fn atomic_address(&mut self, addr: &Address, width: MemWidth) -> Result<Tmp, LiftError> {
         let bytes = size(width)?;
         let address = self.address(addr)?;
-        self.require_multiple(address, bytes, Fault::Misaligned);
+        self.require_atomic_alignment(address, bytes);
 
         Ok(address)
+    }
+
+    /// The instruction faults unless `address` is good for an atomic or ordered
+    /// access to `bytes` bytes.
+    fn require_atomic_alignment(&mut self, address: Tmp, bytes: u8) {
+        if !self.environment.atomics_within_16_bytes || bytes == 16 {
+            return self.require_multiple(address, bytes, Fault::Misaligned);
+        }
+
+        if bytes == 1 {
+            return;
+        }
+
+        let offset = self.build.extract(address, 0, 4);
+        let end = self.build.constant(4, u64::from(17 - bytes));
+        let is_inside = self.build.bin(BinOp::Ult, offset, end);
+
+        if self.build.const_of(is_inside) != Some(1) {
+            self.build.require(is_inside, Fault::Misaligned);
+        }
     }
 
     fn atomic_result(&mut self, op: AtomicOp, old: Tmp, operand: Tmp) -> Result<Tmp, LiftError> {
@@ -1250,9 +1336,9 @@ impl Arm {
         }
 
         let bytes = size(width)?;
-        let first = self.build.load(address, bytes);
+        let first = self.load(address, bytes);
         let second_address = self.plus(address, u64::from(bytes));
-        let second = self.build.load(second_address, bytes);
+        let second = self.load(second_address, bytes);
         self.write(registers[0], first)?;
 
         self.write(registers[1], second)
@@ -1273,9 +1359,9 @@ impl Arm {
         let bytes = size(width)?;
         let first = self.read(registers[0], 8 * bytes)?;
         let second = self.read(registers[1], 8 * bytes)?;
-        self.build.store(address, first);
+        self.store(address, first);
         let second_address = self.plus(address, u64::from(bytes));
-        self.build.store(second_address, second);
+        self.store(second_address, second);
 
         Ok(())
     }

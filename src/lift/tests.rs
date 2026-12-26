@@ -16,8 +16,10 @@
 use super::*;
 use crate::cpu::Cpu;
 use crate::exec::{ExecError, Executor};
+use crate::float::{FloatOp, Format};
 use crate::machine::{Machine, Stop, Why};
 use crate::mem::{Image, Prot};
+use crate::polynomial::PolynomialOp;
 use crate::term::{LeafKind, TermId};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -695,7 +697,7 @@ pub(super) fn compare_terms(
         .map(|leaf| match leaf.kind {
             LeafKind::Input(n) => lookup(&other, inputs[n as usize], leaf.w),
             LeafKind::Undefined { place, .. } => lookup(&after, place, leaf.w),
-            LeafKind::External { what, .. } => after.reg(what.register()) & mask(32),
+            LeafKind::External { what, .. } => after.reg(what.register()) & mask(leaf.w),
             LeafKind::Fresh(_) => unreachable!("only analyses make these"),
         })
         .collect();
@@ -801,6 +803,21 @@ fn terms_predict_other_states() {
     report(failures);
 }
 
+/// Another operation on the same number of words, all of the same widths.
+fn similar_operation(op: FloatOp, format: Format, rng: &mut Rng) -> Option<FloatOp> {
+    let widths = |op: FloatOp| (op.operand_widths(format), op.result_width(format));
+    let all: Vec<FloatOp> = FloatOp::ALL
+        .into_iter()
+        .filter(|&other| other != op && widths(other) == widths(op))
+        .collect();
+
+    if all.is_empty() {
+        return None;
+    }
+
+    Some(all[rng.below(all.len() as u64) as usize])
+}
+
 /// Make one mistake in a translation. Returns `None` if the result would not
 /// pass [`Micro::check`] or is the same program.
 pub(crate) fn break_it(micro: &Micro, rng: &mut Rng) -> Option<(Micro, String)> {
@@ -882,6 +899,20 @@ pub(crate) fn break_it(micro: &Micro, rng: &mut Rng) -> Option<(Micro, String)> 
             Uop::Concat {
                 hi, hi_w, lo, lo_w, ..
             } if hi_w == lo_w => std::mem::swap(hi, lo),
+            Uop::Sign { data, modifier, .. } => std::mem::swap(data, modifier),
+            Uop::Float { op, format, .. } | Uop::Raised { op, format, .. } => {
+                *op = similar_operation(*op, *format, rng)?;
+            }
+            Uop::Polynomial { op, .. } => {
+                let old = *op;
+                let similar = PolynomialOp::ALL.into_iter().filter(|new| {
+                    let is_other = *new != old;
+
+                    is_other && new.is_product() == old.is_product()
+                });
+                let similar: Vec<PolynomialOp> = similar.collect();
+                *op = similar[rng.below(similar.len() as u64) as usize];
+            }
             Uop::SetFlag { flag, w, a, .. } if rng.below(2) == 0 && !is_undefined(*a) => {
                 // Say that the flag is undefined.
                 insert = Some(Uop::Undef {
@@ -1387,10 +1418,10 @@ fn transfers_and_flags_that_end_a_run() {
     assert_eq!(run(&[0x9d], 0, !(1 << 18 | 1 << 8)), Ok(()));
 }
 
-/// Two defects of the executor that lockstep has to report rather than follow.
+/// MOV r64, imm32 before four bytes that continue the sign of the constant.
+/// Earlier revisions of RAX's interpreter skipped them, which lockstep reported.
 #[test]
-fn the_comparison_finds_defects_of_rax() {
-    // MOV r64, imm32 skips four more bytes if they continue the sign.
+fn a_constant_ends_where_its_encoding_does() {
     let code = [0x48, 0xc7, 0xc0, 1, 0, 0, 0, 0, 0, 0, 0];
     let micro = translate(CODE, &code).unwrap();
     assert_eq!(micro.len, 7);
@@ -1398,22 +1429,30 @@ fn the_comparison_finds_defects_of_rax() {
     image.map_zero(CODE, 0x1000, Prot::CODE);
     image.write(CODE, &code).unwrap();
     let image = Arc::new(image);
-    let mut state = Cpu {
+    let state = Cpu {
         pc: CODE,
         ..Cpu::default()
     };
     let mut exec = Executor::new(&image, &state).unwrap();
     let mut machine = Machine::new(image, state.clone());
-    let wrong = compare(&micro, &mut exec.start(), &mut machine, &state).unwrap_err();
-    assert_eq!(wrong, "RAX != translation: rip: 0x40000b != 0x400007");
+    let result = compare(&micro, &mut exec.start(), &mut machine, &state);
+    assert_eq!(result, Ok(Some((0, false))));
+    assert_eq!(exec.state().pc, CODE + 7);
+}
 
-    // MOVSXD r32, r/m32 moves 32 bits. RAX's interpreter does that, but its
-    // lifter extends them to 64, so the translation is refused.
+/// MOVSXD r32, r/m32 moves 32 bits. RAX's interpreter does that, but its lifter
+/// extends them to 64, so the translation is refused.
+#[test]
+fn a_move_that_rax_lifts_wrongly_is_refused() {
     let code = [0x63, 0xc1];
     assert!(translate(CODE, &code).is_err());
     let mut image = Image::new();
     image.map_zero(CODE, 0x1000, Prot::CODE);
     image.write(CODE, &code).unwrap();
+    let mut state = Cpu {
+        pc: CODE,
+        ..Cpu::default()
+    };
     state.set(Reg::RCX, 0x8000_0000);
     let mut exec = Executor::new(&image, &state).unwrap();
     exec.start().step().unwrap();

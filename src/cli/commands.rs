@@ -6,9 +6,10 @@ use super::catalog;
 use devirt::capture::{self, Capture};
 use devirt::detect;
 use devirt::explore::{self, Explorer, Side};
-use devirt::fixture::hex;
+use devirt::fixture::{Region, hex};
 use devirt::formula::{self, Formula};
 use devirt::machine::Policy;
+use devirt::mem::Image;
 use devirt::micro::{Family, Reg};
 use devirt::model::{Model, Options, Origin, To, recover};
 use devirt::show;
@@ -20,6 +21,7 @@ use devirt::{ReplayOptions, replay};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::Instant;
 
 impl Command {
@@ -52,7 +54,12 @@ impl CaptureIt {
         if !destination.is_file() {
             return Err(format!("{} is not a regular file", out.display()).into());
         }
-        for source in std::iter::once(&self.program).chain(&self.input) {
+        let supplied = self.startup.files.iter().map(|(_, host)| host);
+
+        for source in std::iter::once(&self.program)
+            .chain(&self.input)
+            .chain(supplied)
+        {
             #[cfg(unix)]
             let same = {
                 use std::os::unix::fs::MetadataExt;
@@ -76,20 +83,49 @@ impl CaptureIt {
             None => Vec::new(),
             Some(path) => std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
         };
+        // A program with access to the host can change the working directory.
+        let out = std::path::absolute(&self.out)?;
+        let launch = self
+            .startup
+            .launch(&self.program, input, self.at, self.limit);
+
         let started = Instant::now();
-        let capture = Capture::new(&self.program, input, self.at, self.limit)?;
+        let mut capture = Capture::launch(&self.program, &launch)?;
         let seconds = started.elapsed().as_secs_f64();
-        let file = capture::to_elf(&capture.image, self.at);
-        let write = std::fs::write(&self.out, &file);
-        write.map_err(|e| format!("{}: {e}", self.out.display()))?;
-        let mut registers = Map::new();
+
+        for Region { start, len, .. } in &self.include {
+            capture
+                .image
+                .hold(*start, *len)
+                .map_err(|at| format!("--include: the program has nothing at {at:#x}"))?;
+        }
+
+        // The rest of the run can fail, and it can use more of the libraries.
+        let mut file = self.write(&capture.image, &out)?;
+        let end = if self.no_end {
+            None
+        } else {
+            let held = capture.image.pages().len();
+            let end = capture.complete()?;
+
+            if capture.image.pages().len() > held {
+                file = self.write(&capture.image, &out)?;
+            }
+
+            Some(end)
+        };
+
         let cpu = &capture.cpu;
+        let mut registers = Map::new();
+
         for register in cpu.family.registers() {
             let value = cpu.reg(register);
+
             if value != 0 && register != Reg::SYSTEM_FLAGS {
                 registers.insert(register.to_string(), format!("{value:#x}").into());
             }
         }
+
         let mut report = json!({
             "sha256": hex(&Sha256::digest(&file)),
             "bytes": file.len(),
@@ -104,15 +140,25 @@ impl CaptureIt {
             Family::Aarch64 => cpu.nzcv(),
         };
         catalog::describe_flags(&mut report, cpu.family, flags);
-        if !self.no_end {
-            let end = capture.finish()?;
+        catalog::describe_environment(&mut report, capture.image.environment());
+        catalog::describe_access(&mut report, capture.access);
+
+        if let Some(end) = end {
             report["end"] = json!({
                 "status": end.status,
                 "stdout": String::from_utf8_lossy(&end.stdout),
                 "stderr": String::from_utf8_lossy(&end.stderr),
             });
         }
+
         Ok(report)
+    }
+
+    fn write(&self, image: &Image, out: &Path) -> Result<Vec<u8>, Error> {
+        let file = capture::to_elf(image, self.at);
+        std::fs::write(out, &file).map_err(|e| format!("{}: {e}", self.out.display()))?;
+
+        Ok(file)
     }
 }
 
@@ -151,6 +197,7 @@ impl Replay {
         if self.words || text {
             result["words"] = json!(report.words);
         }
+        catalog::describe_formats(&mut result, &fixture.output_words());
         Ok(result)
     }
 }
@@ -255,7 +302,7 @@ impl Explore {
         let values = e.eval(&trail.outputs, &trail.inputs);
         let results = values.into_iter().map(|value| json!(value));
         let results: Map<String, Value> = e.outputs.iter().cloned().zip(results).collect();
-        Ok(json!({
+        let mut report = json!({
             "fixture": fixture.manifest.name,
             "instructions": trail.steps,
             "outputs": results,
@@ -264,7 +311,10 @@ impl Explore {
             "only_within_limits": !self.no_limits,
             "assumed": trail.assumed,
             "seconds": begun.elapsed().as_secs_f64(),
-        }))
+        });
+        catalog::describe_formats(&mut report, &fixture.output_words());
+
+        Ok(report)
     }
 }
 

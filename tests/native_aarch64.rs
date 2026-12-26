@@ -10,6 +10,10 @@
 //! instruction does not name, and it takes no part in the comparison. Neither
 //! does X18, which belongs to the system on macOS.
 //!
+//! The translations are those for a Mac: addresses can have a tag, and atomic
+//! accesses can be unaligned. This process is one for arm64, in which macOS 27
+//! signs no address, so signing and authenticating one change nothing here.
+//!
 //! The test is ignored by default because its result depends on the processor.
 //!
 //! `cargo test --test native_aarch64 -- --ignored --nocapture`
@@ -20,10 +24,12 @@
 #![allow(unsafe_code)]
 
 use devirt::cpu::Cpu;
-use devirt::lift::translate_in;
+use devirt::environment::{Environment, Signing};
+use devirt::float::{FloatOp, Format};
+use devirt::lift::translate_for;
 use devirt::machine::{Machine, Stop};
 use devirt::mem::{Denied, Image, Isa, PAGE, Prot};
-use devirt::micro::{Family, Fault, Flow, Micro, Reg};
+use devirt::micro::{Family, Fault, Flow, Micro, Reg, Uop};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::{c_int, c_void};
@@ -85,6 +91,7 @@ struct Context {
     nzcv: u64,
     fpcr: u64,
     fpsr: u64,
+    dit: u64,
     /// Which of the ways out of the code was taken.
     exit: u64,
     host_v: [[u64; 2]; 8],
@@ -105,6 +112,8 @@ mod a64 {
     pub const FPCR_FROM_X1: u32 = 0xd51b_4401;
     pub const X1_FROM_FPSR: u32 = 0xd53b_4421;
     pub const FPSR_FROM_X1: u32 = 0xd51b_4421;
+    pub const X1_FROM_DIT: u32 = 0xd53b_42a1;
+    pub const DIT_FROM_X1: u32 = 0xd51b_42a1;
 
     pub fn load_x(register: u32, base: u32, offset: usize) -> u32 {
         0xf940_0000 | (offset as u32 / 8) << 10 | base << 5 | register
@@ -173,6 +182,7 @@ fn enter(scratch: u8) -> Vec<u32> {
         (offset_of!(Context, nzcv), a64::NZCV_FROM_X1),
         (offset_of!(Context, fpcr), a64::FPCR_FROM_X1),
         (offset_of!(Context, fpsr), a64::FPSR_FROM_X1),
+        (offset_of!(Context, dit), a64::DIT_FROM_X1),
     ] {
         code.push(a64::load_x(1, 0, offset));
         code.push(set);
@@ -211,6 +221,7 @@ fn leave(scratch: u8, exit: u32) -> Vec<u32> {
         (a64::X1_FROM_NZCV, offset_of!(Context, nzcv)),
         (a64::X1_FROM_FPCR, offset_of!(Context, fpcr)),
         (a64::X1_FROM_FPSR, offset_of!(Context, fpsr)),
+        (a64::X1_FROM_DIT, offset_of!(Context, dit)),
         (a64::x1_from_number(exit), offset_of!(Context, exit)),
     ] {
         code.push(get);
@@ -411,6 +422,7 @@ impl Native {
         context.nzcv = before.nzcv();
         context.fpcr = before.reg(Reg::FPCR);
         context.fpsr = before.reg(Reg::FPSR);
+        context.dit = before.reg(Reg::DIT);
 
         RUNNING.set(Running {
             context,
@@ -446,6 +458,7 @@ impl Native {
         after.set_nzcv(context.nzcv);
         after.set(Reg::FPCR, context.fpcr);
         after.set(Reg::FPSR, context.fpsr);
+        after.set(Reg::DIT, context.dit);
         after.pc = match context.exit {
             0 => stub.micro.next_pc(),
             _ => stub.taken,
@@ -490,6 +503,16 @@ impl Rng {
         };
 
         first << 5 | second
+    }
+
+    /// [`Rng::address`], sometimes with a tag.
+    fn tagged_address(&mut self, start: u64) -> u64 {
+        let tag = match self.below(8) {
+            0 => self.next() & 0xff << 56,
+            _ => 0,
+        };
+
+        self.address(start) | tag
     }
 
     /// An address in the data at `start` or next to it.
@@ -542,26 +565,98 @@ impl Rng {
         out
     }
 
+    /// Eight bytes of floating-point numbers in one of the formats.
+    fn numbers(&mut self, layouts: &[Layout]) -> u64 {
+        let layout = layouts[self.below(layouts.len() as u64) as usize];
+        let mut out = 0;
+
+        for lsb in (0..64).step_by(layout.width as usize) {
+            out |= self.number(layout) << lsb;
+        }
+
+        out
+    }
+
+    /// A number whose exponent or fraction is often at an end or in the middle.
+    fn number(&mut self, layout: Layout) -> u64 {
+        let Layout {
+            width,
+            fraction_bits,
+        } = layout;
+        let sign = 1 << (width - 1);
+        let largest = (sign - 1) >> fraction_bits;
+        let middle = largest / 2;
+        let near = self.below(5);
+        let exponent = match self.below(8) {
+            0 => 0,
+            1 => 1 + near,
+            2 => largest,
+            3 => largest - 1 - near,
+            4 | 5 => middle + near - 2,
+            // As large as an integer.
+            6 => largest.min(middle + self.below(66)),
+            _ => self.below(largest + 1),
+        };
+        let all = (1 << fraction_bits) - 1;
+        let fraction = match self.below(6) {
+            0 => 0,
+            1 => near,
+            2 => all - near,
+            3 => 1 << self.below(fraction_bits.into()),
+            _ => self.next() & all,
+        };
+
+        let sign = sign * self.below(2);
+
+        sign | exponent << fraction_bits | fraction
+    }
+
+    /// Fill the SIMD registers with integers or with numbers that the
+    /// instruction calculates with.
+    fn fill_vectors(&mut self, stub: &Stub, cpu: &mut Cpu) {
+        let layouts = layouts(&stub.micro);
+
+        for n in 0..32 {
+            for half in 0..2 {
+                let has_integers = layouts.is_empty() || self.below(16) == 0;
+                let word = if has_integers {
+                    self.elements()
+                } else {
+                    self.numbers(&layouts)
+                };
+                cpu.set(Reg::v(n, half), word);
+            }
+        }
+
+        // Equal numbers, or some that only differ in their signs.
+        if !layouts.is_empty() && self.below(4) == 0 {
+            let [first, second] = [5, 16].map(|lsb| (stub.word >> lsb & 31) as u8);
+            let signs = 0x8000_8000_8000_8000 * self.below(2);
+
+            for half in 0..2 {
+                let numbers = cpu.reg(Reg::v(first, half));
+                cpu.set(Reg::v(second, half), numbers ^ signs);
+            }
+        }
+    }
+
     /// A state in which to execute an instruction.
     fn state(&mut self, stub: &Stub, data: u64) -> Cpu {
-        // Rounding mode, flushing to zero and default NaN
-        const FPCR_BITS: u64 = 0x03c0_0000;
+        // How to round, flushing to zero, default NaN and the alternative half
+        const FPCR_BITS: u64 = 0x07c8_0000;
         const FPSR_BITS: u64 = 0x0800_009f;
         let mut cpu = Cpu::new(Family::Aarch64);
         cpu.pc = stub.micro.pc;
 
         for n in 0..31 {
             let value = match self.below(8) {
-                0..=2 => self.address(data),
+                0..=2 => self.tagged_address(data),
                 3 | 4 => self.small(),
                 _ => self.elements(),
             };
             cpu.set(Reg::x(n), value);
         }
-        for n in 0..32 {
-            cpu.set(Reg::v(n, 0), self.elements());
-            cpu.set(Reg::v(n, 1), self.elements());
-        }
+        self.fill_vectors(stub, &mut cpu);
 
         let is_transfer = stub.word >> 25 & 0b101 == 0b100;
         let base = (stub.word >> 5 & 31) as u8;
@@ -569,7 +664,7 @@ impl Rng {
         if matches!(stub.micro.flow, Flow::Indirect { .. }) {
             cpu.set(Reg::x(base), stub.taken);
         } else if is_transfer && base < 31 && self.below(8) != 0 {
-            let address = self.address(data);
+            let address = self.tagged_address(data);
             cpu.set(Reg::x(base), address);
         }
 
@@ -582,10 +677,71 @@ impl Rng {
         cpu.set(Reg::SP, stack);
         cpu.set(Reg::FPCR, self.next() & FPCR_BITS);
         cpu.set(Reg::FPSR, self.next() & FPSR_BITS);
+        cpu.set(Reg::DIT, self.below(2) << 24);
         cpu.set_nzcv(self.next());
+
+        if stub.has_mark {
+            let address = match base {
+                31 => stack,
+                _ => cpu.reg(Reg::x(base)),
+            };
+            cpu.set(Reg::EXCLUSIVE, mark(stub.word, address));
+        }
 
         cpu
     }
+}
+
+/// How many bits a floating-point number has, and its fraction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Layout {
+    width: u32,
+    fraction_bits: u32,
+}
+
+impl Layout {
+    fn of(format: Format) -> Layout {
+        let fraction_bits = match format {
+            Format::Half => 10,
+            Format::Brain => 7,
+            Format::Single => 23,
+            Format::Double => 52,
+        };
+
+        Layout {
+            width: format.width().into(),
+            fraction_bits,
+        }
+    }
+}
+
+/// How the numbers look that an instruction calculates with.
+fn layouts(micro: &Micro) -> Vec<Layout> {
+    let mut all = Vec::new();
+
+    for micro_op in &micro.ops {
+        let Uop::Float { op, format, .. } = *micro_op else {
+            continue;
+        };
+        let mut formats = vec![format];
+
+        if op == FloatOp::AddProductOfHalves {
+            formats.push(Format::Half);
+        }
+
+        // Some instructions take the halves of a word for `bfloat16` numbers.
+        if format == Format::Single {
+            formats.push(Format::Brain);
+        }
+
+        for layout in formats.into_iter().map(Layout::of) {
+            if !all.contains(&layout) {
+                all.push(layout);
+            }
+        }
+    }
+
+    all
 }
 
 /// An instruction with the code around it.
@@ -597,27 +753,76 @@ struct Stub {
     /// Where a branch goes.
     taken: u64,
     scratch: u8,
+    /// For an exclusive store: an exclusive load of the same address is
+    /// executed before it.
+    has_mark: bool,
 }
 
 /// True for an instruction whose effect the processor or the system chooses:
-/// pointer authentication, the thread pointer and writes of FPCR and FPSR.
+/// the thread pointers, the counters, a description of the caches, writes of
+/// FPCR and FPSR, and removing a signature. An address has 47 bits below the
+/// signature in macOS, and 48 in RAX.
 fn depends_on_the_system(word: u32) -> bool {
-    let is_hint = word & 0xffff_f01f == 0xd503_201f;
-    let hint = word >> 5 & 0x7f;
-    let is_authentication = is_hint && matches!(hint, 7..=15 | 24..=31);
+    let removes_signature = word == 0xd503_20ff || word & 0xffff_fbe0 == 0xdac1_43e0;
     let is_thread_pointer = word & 0xffdf_ffe0 == 0xd51b_d040;
     let sets_control = word & 0xffff_ffc0 == 0xd51b_4400;
+    let is_known_register = matches!(
+        word & 0xffff_ffe0,
+        // CTR_EL0, which macOS reads for the program, and TPIDRRO_EL0
+        0xd53b_0020 | 0xd53b_d060
+        // CNTFRQ_EL0, CNTVCT_EL0 and CNTVCTSS_EL0
+        | 0xd53b_e000 | 0xd53b_e040 | 0xd53b_e0c0
+    );
 
-    is_authentication || is_thread_pointer || sets_control
+    is_thread_pointer || sets_control || is_known_register || removes_signature
 }
 
-/// A register that is in none of the fields that can name one.
+/// DC CVAU and IC IVAU. The processor faults for an address without memory,
+/// which RAX and the translation do not.
+fn cleans_code(word: u32) -> bool {
+    matches!(word & 0xffff_ffe0, 0xd50b_7b20 | 0xd50b_7520)
+}
+
+/// True for an exclusive load or store.
+fn is_exclusive(word: u32) -> bool {
+    let is_in_group = word & 0x3f80_0000 == 0x0800_0000;
+    let is_pair = word >> 21 & 1 == 1;
+    let is_compare_and_swap = is_pair && word >> 31 == 0;
+
+    is_in_group && !is_compare_and_swap
+}
+
+fn is_exclusive_store(word: u32) -> bool {
+    is_exclusive(word) && word >> 22 & 1 == 0
+}
+
+/// An exclusive load of the first element that an exclusive store writes. The
+/// result goes nowhere.
+fn exclusive_load(store: u32) -> u32 {
+    const LOAD: u32 = 1 << 22;
+    const NO_REGISTERS: u32 = 31 << 16 | 31 << 10 | 31;
+    let size_and_base = store & (3 << 30 | 31 << 5);
+
+    0x0800_0000 | LOAD | NO_REGISTERS | size_and_base
+}
+
+/// What [`Reg::EXCLUSIVE`] holds if this exclusive store of `address` is going
+/// to store.
+fn mark(store: u32, address: u64) -> u64 {
+    let is_pair = store >> 21 & 1;
+    let bytes = 1u64 << (store >> 30) << is_pair;
+
+    bytes << 56 | address & u64::MAX >> 8
+}
+
+/// A register that is in none of the fields that can name one. A field can also
+/// stand for a pair, which has the register after it as well.
 fn unnamed_register(word: u32) -> u8 {
     let fields = [0, 5, 10, 16].map(|lsb| word >> lsb & 31);
 
-    (19..24)
-        .find(|n| !fields.contains(n))
-        .expect("four fields name four registers") as u8
+    (19..28)
+        .find(|n| !fields.contains(n) && !fields.contains(&(n - 1)))
+        .expect("four fields name eight registers at most") as u8
 }
 
 /// The bits of a direct branch that hold its offset: the lowest one and how
@@ -688,10 +893,29 @@ impl Batch {
 
     /// Add an instruction if it translates and can be tested. The code is going
     /// to be at `code_start`. A load relative to the program counter gets
-    /// `data` as its address.
+    /// `data` as its address. An exclusive store is there twice, without and
+    /// with a load that lets it store.
     fn add(&mut self, word: u32, lengths: &Lengths, code_start: u64, data: u64) {
+        self.add_one(word, None, lengths, code_start, data);
+
+        if is_exclusive_store(word) {
+            let load = exclusive_load(word);
+            self.add_one(word, Some(load), lengths, code_start, data);
+        }
+    }
+
+    /// `first` is an instruction that is executed before the one with `word`.
+    fn add_one(
+        &mut self,
+        word: u32,
+        first: Option<u32>,
+        lengths: &Lengths,
+        code_start: u64,
+        data: u64,
+    ) {
         let entry = 4 * self.code.len() as u64;
-        let at = code_start + entry + 4 * lengths.enter as u64;
+        let before = lengths.enter + usize::from(first.is_some());
+        let at = code_start + entry + 4 * before as u64;
         let taken = at + 4 + 4 * lengths.leave as u64;
         let is_literal = word & 0x3b00_0000 == 0x1800_0000;
         let word = if let Some(field) = branch_field(word) {
@@ -708,7 +932,9 @@ impl Batch {
             return;
         }
 
-        let Ok(micro) = translate_in(Isa::Aarch64, at, &word.to_le_bytes()) else {
+        let environment = Environment::apple(Signing::Off);
+        let translation = translate_for(Isa::Aarch64, &environment, at, &word.to_le_bytes());
+        let Ok(micro) = translation else {
             return;
         };
         let is_indirect = matches!(micro.flow, Flow::Indirect { .. });
@@ -719,6 +945,7 @@ impl Batch {
 
         let scratch = unnamed_register(word);
         self.code.extend(enter(scratch));
+        self.code.extend(first);
         self.code.push(word);
         self.code.extend(leave(scratch, 0));
 
@@ -732,6 +959,7 @@ impl Batch {
             entry,
             taken,
             scratch,
+            has_mark: first.is_some(),
         });
     }
 }
@@ -743,7 +971,7 @@ enum Outcome {
     /// Both sides fault.
     Stopped,
     /// The translation stops for a reason that this processor does not have, or
-    /// at an address that is not ours to access.
+    /// the instruction uses an address that is not ours to access.
     Skipped,
 }
 
@@ -776,8 +1004,10 @@ impl Sides {
         let stopped = self.machine.execute(&stub.micro, state).err();
 
         match stopped {
-            // Processors since ARMv8.4 allow some of these.
-            Some(Stop::Fault(Fault::Misaligned)) => return Ok(Outcome::Skipped),
+            // This processor does not stop within 16 bytes, but RAX does.
+            Some(Stop::Fault(Fault::Misaligned)) if is_exclusive(stub.word) => {
+                return Ok(Outcome::Skipped);
+            }
             Some(Stop::Memory(Denied::Unmapped { addr, size })) => {
                 let last = addr.wrapping_add(u64::from(size) - 1);
 
@@ -788,7 +1018,19 @@ impl Sides {
             _ => {}
         }
 
-        let after = match (stopped, self.native.run(stub, state)) {
+        if cleans_code(stub.word) {
+            let address = match stub.word & 31 {
+                31 => 0,
+                register => state.reg(Reg::x(register as u8)),
+            };
+            let offset = address.wrapping_sub(self.native.data());
+
+            if offset >= DATA_LEN as u64 {
+                return Ok(Outcome::Skipped);
+            }
+        }
+
+        let after = match (stopped, self.run_native(stub, state)) {
             (None, Ok(after)) => after,
             (None, Err(signal)) => return Err(format!("only the processor stops: {signal}")),
             (Some(stop), Ok(_)) => return Err(format!("only the translation stops: {stop}")),
@@ -806,6 +1048,28 @@ impl Sides {
         let text: Vec<String> = differences.iter().map(|d| d.to_string()).collect();
 
         Err(format!("processor != translation: {}", text.join(", ")))
+    }
+
+    /// Execute the instruction in `stub` on the processor. Nothing can read the
+    /// mark for exclusive stores there, so the result has that of the machine.
+    fn run_native(&mut self, stub: &Stub, state: &Cpu) -> Result<Cpu, c_int> {
+        let status = Reg::x((stub.word >> 16 & 31) as u8 % 31);
+        let is_discarded = stub.word >> 16 & 31 == 31;
+        let mut after = self.native.run(stub, state)?;
+
+        // An interrupt between the two instructions takes the mark away. Then
+        // nothing was stored.
+        for _ in 0..100 {
+            if !stub.has_mark || is_discarded || after.reg(status) == 0 {
+                break;
+            }
+
+            after = self.native.run(stub, state)?;
+        }
+
+        after.set(Reg::EXCLUSIVE, self.machine.cpu.reg(Reg::EXCLUSIVE));
+
+        Ok(after)
     }
 
     /// Compare the data and make it the same again. `everywhere`, or only

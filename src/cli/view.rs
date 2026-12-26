@@ -4,6 +4,7 @@
 mod program;
 
 use super::args::{Command, InputValue};
+use devirt::decimal;
 use devirt::slice::Follow;
 use serde_json::Value;
 
@@ -68,6 +69,16 @@ impl View {
         );
     }
 
+    /// Words by name, with their formats by name if there are any.
+    fn words(&mut self, title: &str, words: &Value, formats: &Value) {
+        let pairs = words.as_object().into_iter().flatten();
+        self.table(
+            title,
+            ["Name", "Value"],
+            pairs.map(|(name, value)| [name.clone(), number(value, &formats[name.as_str()])]),
+        );
+    }
+
     fn lines(&mut self, title: &str, list: &Value) {
         self.table(
             title,
@@ -92,6 +103,18 @@ fn display(value: &Value) -> String {
             .join(", "),
         Value::Null => "—".into(),
         _ => value.to_string(),
+    }
+}
+
+/// The value of a word, and the number that its bits stand for if there is a
+/// format.
+fn number(value: &Value, format: &Value) -> String {
+    let bits = display(value);
+    let format = format.as_str().and_then(decimal::format_named);
+
+    match (format, value.as_u64()) {
+        (Some(format), Some(word)) => format!("{bits} = {}", decimal::text(format, word)),
+        _ => bits,
     }
 }
 
@@ -140,7 +163,7 @@ pub(super) fn build(command: &Command, r: &Value) -> View {
                     replay.unknown.join(", ")
                 ));
             }
-            v.pairs("Outputs", &r["words"]);
+            v.words("Outputs", &r["words"], &r["formats"]);
             let formulas = r["formulas"].as_object().into_iter().flatten();
             v.table(
                 "Formulas",
@@ -176,6 +199,11 @@ pub(super) fn build(command: &Command, r: &Value) -> View {
                 ["Property", "Value"],
                 [["SHA-256".into(), display(&r["sha256"])], flags(r)],
             );
+            if r["access"] == "host" {
+                v.note = "The program ran with access to this Mac.".into();
+            }
+
+            v.pairs("Environment", &r["environment"]);
             v.pairs("Registers", &r["registers"]);
             v.pairs("Program exit", &r["end"]);
         }
@@ -200,6 +228,7 @@ pub(super) fn build(command: &Command, r: &Value) -> View {
             program.inputs.set.iter().map(|(name, input)| {
                 let value = match input {
                     InputValue::Number(n) => n.to_string(),
+                    InputValue::Decimal(text) => text.clone(),
                     InputValue::File(path) => format!("@{path}"),
                 };
                 [name.clone(), value]
@@ -302,7 +331,7 @@ fn inspect(v: &mut View, r: &Value) {
                 [
                     display(&w["name"]),
                     display(&w["bits"]),
-                    display(&w["value"]),
+                    number(&w["value"], &w["format"]),
                     range,
                 ]
             }),
@@ -335,6 +364,7 @@ fn inspect(v: &mut View, r: &Value) {
 }
 
 fn memory_setup(v: &mut View, r: &Value) {
+    v.pairs("Environment", &r["environment"]);
     v.table(
         "Memory maps",
         ["Address", "Bytes", "Purpose"],
@@ -397,7 +427,7 @@ fn explore(v: &mut View, r: &Value) {
     if r["only_within_limits"] == true {
         v.note = "The search for alternative paths respects the fixture’s input ranges.".into();
     }
-    v.pairs("Outputs", &r["outputs"]);
+    v.words("Outputs", &r["outputs"], &r["formats"]);
     v.pairs("Formulas", &r["formulas"]);
     v.pairs("Assumed values", &r["assumed"]);
     v.table(

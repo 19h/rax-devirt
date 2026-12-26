@@ -1,15 +1,16 @@
-//! Prepare a direct binary region or a live Linux snapshot without a temporary
-//! manifest, snapshot file or second invocation.
+//! Prepare a direct binary region or the memory of a live program without a
+//! temporary manifest, snapshot file or second invocation.
 
 use super::Error;
-use super::args::{Architecture, Direct, Run};
+use super::args::{self, Architecture, Direct, Run};
 use super::catalog;
 use super::changes::Changes;
 use devirt::Fixture;
 use devirt::capture::{self, Capture};
 use devirt::devirtualize::Options;
-use devirt::fixture::{FixtureError, Manifest, hex, processor};
-use devirt::mem::Isa;
+use devirt::environment::{Environment, Signing};
+use devirt::fixture::{self, FixtureError, Manifest, hex, processor};
+use devirt::mem::{Image, Isa};
 use devirt::micro::{Family, Reg};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -71,15 +72,19 @@ fn manifest_error(error: FixtureError) -> Error {
 
 impl Direct {
     fn load(&self, path: &Path, mut manifest: Manifest) -> Result<(Fixture, Option<Value>), Error> {
-        let (bytes, startup) = if self.capture {
-            let (bytes, startup) = self.snapshot(path, &mut manifest)?;
+        if self.capture {
+            let (image, startup) = self.snapshot(path, &mut manifest)?;
+            let fixture = Fixture::from_image(manifest, path, image)?;
 
-            (bytes, Some(startup))
-        } else {
-            (read(path)?, None)
-        };
+            return Ok((fixture, Some(startup)));
+        }
 
+        let bytes = read(path)?;
         manifest.sha256 = hex(&Sha256::digest(&bytes));
+
+        if let Some(signing) = self.signing {
+            manifest.environment = Some(self.environment(&bytes, signing.into()));
+        }
 
         if manifest.family().is_none() {
             // A file that no loader takes is refused below.
@@ -91,7 +96,7 @@ impl Direct {
             None => Fixture::from_bytes(manifest, path, &bytes)?,
         };
 
-        Ok((fixture, startup))
+        Ok((fixture, None))
     }
 
     /// The instruction set of code without a header.
@@ -100,6 +105,17 @@ impl Direct {
             None | Some(Architecture::X86_64) => Isa::X86_64,
             Some(Architecture::Aarch64) => Isa::Aarch64,
         }
+    }
+
+    /// The rules for an image whose program signs these pointers. Nothing says
+    /// where code without a header comes from. If it signs pointers, it is most
+    /// likely from a Mac.
+    fn environment(&self, bytes: &[u8], signing: Signing) -> Environment {
+        if self.raw_base.is_some() {
+            return Environment::apple(signing);
+        }
+
+        fixture::environment(bytes).with_signing(signing)
     }
 
     fn declaration(&self, path: &Path) -> Result<Manifest, Error> {
@@ -127,6 +143,7 @@ impl Direct {
             output,
             rflags: self.rflags,
             nzcv: self.nzcv,
+            environment: None,
             registers: self.register.iter().cloned().collect(),
             map: self.map.clone(),
             patch: self.data.clone(),
@@ -140,7 +157,10 @@ impl Direct {
         Ok(manifest)
     }
 
-    fn snapshot(&self, path: &Path, manifest: &mut Manifest) -> Result<(Vec<u8>, Value), Error> {
+    /// The memory of the program at the start of the region. The manifest gets
+    /// its registers, and the hash of the file that `devirt capture` would write
+    /// at this point.
+    fn snapshot(&self, path: &Path, manifest: &mut Manifest) -> Result<(Image, Value), Error> {
         let stdin = match &self.stdin {
             Some(path) => read(path)?,
             None => Vec::new(),
@@ -148,7 +168,8 @@ impl Direct {
         let input_hash = hex(&Sha256::digest(&stdin));
         let limit = self.capture_limit.unwrap_or(10_000_000_000);
         let bytes = read(path)?;
-        let capture = Capture::from_bytes(path, bytes, stdin, manifest.start, limit)?;
+        let launch = self.startup.launch(path, stdin, manifest.start, limit);
+        let capture = Capture::launch_bytes(path, bytes, &launch)?;
 
         match capture.cpu.family {
             Family::X86 => manifest.rflags = Some(capture.cpu.rflags()),
@@ -164,15 +185,36 @@ impl Direct {
         }
 
         let bytes = capture::to_elf(&capture.image, manifest.start);
-        let startup = json!({
+        manifest.sha256 = hex(&Sha256::digest(&bytes));
+
+        let mut startup = json!({
             "program": path.to_string_lossy(),
             "program_sha256": capture.program_sha256,
             "stdin_sha256": input_hash,
             "instructions": capture.instructions,
             "limit": limit,
         });
+        catalog::describe_access(&mut startup, capture.access);
 
-        Ok((bytes, startup))
+        if !launch.arguments.is_empty() {
+            startup["arguments"] = json!(launch.arguments);
+        }
+
+        if !launch.variables.is_empty() {
+            startup["variables"] = json!(launch.variables);
+        }
+
+        Ok((capture.image, startup))
+    }
+}
+
+impl From<args::Signing> for Signing {
+    fn from(choice: args::Signing) -> Signing {
+        match choice {
+            args::Signing::Off => Signing::Off,
+            args::Signing::Arm64 => Signing::Arm64,
+            args::Signing::Arm64e => Signing::Arm64e,
+        }
     }
 }
 

@@ -14,10 +14,14 @@
 //! if-then-else that is not selected. That is what lets two paths of a program
 //! be merged: the load that only one of them performs does not hurt the other.
 
+use crate::environment::{Key, KeyName};
+use crate::float::Calculation;
 use crate::micro::{External, Place};
+use crate::polynomial::{self, PolynomialOp};
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp};
 use hashbrown::HashTable;
 use rustc_hash::FxHashMap;
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, BuildHasherDefault};
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -131,6 +135,36 @@ pub enum Node {
         addr: TermId,
         size: u8,
     },
+    /// The hash of two 64-bit words under a key of the graph, which is what a
+    /// signature is made of. See [`crate::signature`].
+    Sign {
+        key: KeyName,
+        data: TermId,
+        modifier: TermId,
+    },
+    /// The word that a floating-point operation computes. An operand that it
+    /// does not use is the same as the first. See [`crate::float`].
+    Float {
+        what: Calculation,
+        a: TermId,
+        b: TermId,
+        c: TermId,
+    },
+    /// The exceptions that the same operation notes, eight bits wide.
+    Raised {
+        what: Calculation,
+        a: TermId,
+        b: TermId,
+        c: TermId,
+    },
+    /// Arithmetic without carries, or a step of AES. An operation on one word
+    /// has it as both operands. See [`crate::polynomial`].
+    Polynomial {
+        op: PolynomialOp,
+        w: u8,
+        a: TermId,
+        b: TermId,
+    },
 }
 
 const _: () = assert!(size_of::<Node>() == 16);
@@ -153,6 +187,20 @@ impl Node {
             Node::Concat { hi, lo } => {
                 f(hi);
                 f(lo);
+            }
+            Node::Sign { data, modifier, .. } => {
+                f(data);
+                f(modifier);
+            }
+            Node::Float { what, a, b, c } | Node::Raised { what, a, b, c } => {
+                for operand in [a, b, c].into_iter().take(what.operands()) {
+                    f(operand);
+                }
+            }
+            Node::Polynomial { op, a, b, .. } => {
+                for operand in [a, b].into_iter().take(op.operands()) {
+                    f(operand);
+                }
             }
             Node::Ter { a, b, c, .. } => {
                 f(a);
@@ -185,6 +233,31 @@ impl Node {
                 hi: f(hi),
                 lo: f(lo),
             },
+            Node::Sign {
+                key,
+                data,
+                modifier,
+            } => Node::Sign {
+                key,
+                data: f(data),
+                modifier: f(modifier),
+            },
+            Node::Float { what, a, b, c } => {
+                let [a, b, c] = float_operands(what, [a, b, c], f);
+
+                Node::Float { what, a, b, c }
+            }
+            Node::Raised { what, a, b, c } => {
+                let [a, b, c] = float_operands(what, [a, b, c], f);
+
+                Node::Raised { what, a, b, c }
+            }
+            Node::Polynomial { op, w, a, b } => Node::Polynomial {
+                op,
+                w,
+                a: f(a),
+                b: f(b),
+            },
             Node::Ter { op, w, a, b, c } => Node::Ter {
                 op,
                 w,
@@ -194,6 +267,22 @@ impl Node {
             },
         }
     }
+}
+
+/// The operands of a floating-point node with `f` applied to each that the
+/// operation uses. The others stay the same as the first, so that equal nodes
+/// are equal in every field.
+fn float_operands(
+    what: Calculation,
+    [a, b, c]: [TermId; 3],
+    mut f: impl FnMut(TermId) -> TermId,
+) -> [TermId; 3] {
+    let count = what.operands();
+    let a = f(a);
+    let b = if count > 1 { f(b) } else { a };
+    let c = if count > 2 { f(c) } else { a };
+
+    [a, b, c]
 }
 
 /// The initial memory image, as far as terms need it.
@@ -217,7 +306,15 @@ pub trait Rom: Send + Sync {
         let _ = (first, last);
         false
     }
+
+    /// The keys that the program of this image signs pointers with.
+    fn keys(&self) -> Keys {
+        Keys::new()
+    }
 }
+
+/// See [`Environment::keys`](crate::environment::Environment::keys).
+pub type Keys = BTreeMap<KeyName, Key>;
 
 /// An image with nothing in it.
 pub struct NoRom;
@@ -300,12 +397,15 @@ pub struct Graph {
     leaves: Vec<Leaf>,
     names: Vec<String>,
     fresh: u32,
+    /// Those of `rom`, and of every graph that terms were taken from.
+    keys: Keys,
     rom: Arc<dyn Rom>,
 }
 
 impl Graph {
     pub fn new(rom: Arc<dyn Rom>) -> Graph {
         Graph {
+            keys: rom.keys(),
             nodes: Vec::new(),
             info: Vec::new(),
             known: Vec::new(),
@@ -429,6 +529,28 @@ impl Graph {
         &self.rom
     }
 
+    /// The keys that [`Node::Sign`] can name.
+    pub fn keys(&self) -> &Keys {
+        &self.keys
+    }
+
+    /// Take over the keys of another graph.
+    ///
+    /// # Panics
+    ///
+    /// If a key has another value here, because then the same term would have
+    /// two values.
+    fn share_keys(&mut self, from: &Graph) {
+        for (&name, &key) in &from.keys {
+            let known = self.keys.insert(name, key);
+
+            assert!(
+                known.is_none_or(|known| known == key),
+                "the graphs have different keys {name}"
+            );
+        }
+    }
+
     /// Every free variable, by [`LeafId`].
     pub fn leaves(&self) -> &[Leaf] {
         &self.leaves
@@ -465,11 +587,15 @@ impl Graph {
             | Node::Extract { w, .. }
             | Node::Zext { w, .. }
             | Node::Sext { w, .. }
+            | Node::Polynomial { w, .. }
             | Node::Ter { w, .. } => w,
             Node::Un { op, w, .. } => op.result_width(w),
             Node::Bin { op, w, .. } => op.result_width(w),
             Node::Concat { hi, lo } => self.width(hi) + self.width(lo),
             Node::Load { size, .. } => size * 8,
+            Node::Sign { .. } => 64,
+            Node::Float { what, .. } => what.op.result_width(what.format),
+            Node::Raised { .. } => 8,
         };
         let known = crate::rules::known_bits(self, node, w);
         debug_assert_eq!(known.zeros & known.ones, 0, "{node:?}");
@@ -639,6 +765,91 @@ impl Graph {
             return self.constant(size * 8, value);
         }
         self.intern(Node::Load { addr, size })
+    }
+
+    /// The hash of two 64-bit words under the key with this name, which must
+    /// be one of [`Graph::keys`].
+    pub fn sign(&mut self, key: KeyName, data: TermId, modifier: TermId) -> TermId {
+        assert_eq!(self.width(data), 64);
+        assert_eq!(self.width(modifier), 64);
+        let value = *self.keys.get(&key).expect("the key is in use");
+
+        match (self.as_const(data), self.as_const(modifier)) {
+            (Some(data), Some(modifier)) => self.constant(64, value.hash(data, modifier)),
+            _ => self.intern(Node::Sign {
+                key,
+                data,
+                modifier,
+            }),
+        }
+    }
+
+    /// The word that a floating-point operation computes from the operands it
+    /// uses. Only constants are simplified: no law of arithmetic holds for
+    /// numbers that are rounded.
+    pub fn float(&mut self, what: Calculation, operands: &[TermId]) -> TermId {
+        let [a, b, c] = self.checked_operands(what, operands);
+
+        if let Some(values) = self.float_constants(what, [a, b, c]) {
+            let w = what.op.result_width(what.format);
+
+            return self.constant(w, what.value(values));
+        }
+
+        self.intern(Node::Float { what, a, b, c })
+    }
+
+    /// The exceptions that the operation notes in FPSR, eight bits wide.
+    pub fn raised(&mut self, what: Calculation, operands: &[TermId]) -> TermId {
+        let [a, b, c] = self.checked_operands(what, operands);
+
+        if let Some(values) = self.float_constants(what, [a, b, c]) {
+            return self.constant(8, what.raised(values).into());
+        }
+
+        self.intern(Node::Raised { what, a, b, c })
+    }
+
+    /// Arithmetic without carries, or a step of AES. An operation on one word
+    /// takes it as both operands. Only constants are simplified.
+    pub fn polynomial(&mut self, op: PolynomialOp, a: TermId, b: TermId) -> TermId {
+        let w = self.width(a);
+        assert_eq!(w, self.width(b));
+        assert!(op.has_width(w), "{op:?} of {w} bits");
+        assert!(op.operands() == 2 || a == b, "{op:?} has one operand");
+
+        if let (Some(a), Some(b)) = (self.as_const(a), self.as_const(b)) {
+            return self.constant(w, polynomial::value(op, w, a, b));
+        }
+
+        // Products commute. The older term comes first, as in other products.
+        self.intern(Node::Polynomial {
+            op,
+            w,
+            a: a.min(b),
+            b: a.max(b),
+        })
+    }
+
+    fn checked_operands(&self, what: Calculation, operands: &[TermId]) -> [TermId; 3] {
+        let widths = what.op.operand_widths(what.format);
+        assert_eq!(operands.len(), what.operands());
+
+        for (&operand, w) in operands.iter().zip(widths) {
+            assert_eq!(self.width(operand), w, "{what:?}");
+        }
+
+        [0, 1, 2].map(|n| *operands.get(n).unwrap_or(&operands[0]))
+    }
+
+    fn float_constants(&self, what: Calculation, operands: [TermId; 3]) -> Option<[u64; 3]> {
+        let mut values = [0; 3];
+
+        for n in 0..what.operands() {
+            values[n] = self.as_const(operands[n])?;
+        }
+
+        Some(values)
     }
 
     /// The flag that `rule` defines, as a one-bit term. `b` and `c` are only
@@ -851,6 +1062,14 @@ impl Graph {
                     .load(addr, size)
                     .ok_or(OutsideImage { addr, size })?
             }
+            Node::Sign {
+                key,
+                data,
+                modifier,
+            } => self.keys[&key].hash(v(data), v(modifier)),
+            Node::Float { what, a, b, c } => what.value([v(a), v(b), v(c)]),
+            Node::Raised { what, a, b, c } => what.raised([v(a), v(b), v(c)]).into(),
+            Node::Polynomial { op, w, a, b } => polynomial::value(op, w, v(a), v(b)),
         })
     }
 
@@ -867,6 +1086,22 @@ impl Graph {
             Node::Zext { a, w } => self.zext(f(a), w),
             Node::Sext { a, w } => self.sext(f(a), w),
             Node::Load { addr, size } => self.load(f(addr), size),
+            Node::Sign {
+                key,
+                data,
+                modifier,
+            } => self.sign(key, f(data), f(modifier)),
+            Node::Float { what, a, b, c } => {
+                let operands = float_operands(what, [a, b, c], f);
+
+                self.float(what, &operands[..what.operands()])
+            }
+            Node::Raised { what, a, b, c } => {
+                let operands = float_operands(what, [a, b, c], f);
+
+                self.raised(what, &operands[..what.operands()])
+            }
+            Node::Polynomial { op, a, b, .. } => self.polynomial(op, f(a), f(b)),
         }
     }
 
@@ -1019,6 +1254,7 @@ impl Graph {
         roots: &[TermId],
         mut other: impl FnMut(&mut Graph, TermId) -> Option<TermId>,
     ) -> Vec<TermId> {
+        self.share_keys(from);
         let live = from.cone(roots.iter().copied());
         let mut new: Vec<Option<TermId>> = vec![None; live.len()];
         for i in (0..live.len()).filter(|&i| live[i]) {
@@ -1500,6 +1736,11 @@ mod tests {
             g.sext(high, 64),
         ];
         roots.extend(more);
+        let column = g.extract(x, 7, 32);
+        roots.extend(PolynomialOp::ALL.map(|op| {
+            let other = if op.is_product() { more[2] } else { column };
+            g.polynomial(op, column, other)
+        }));
         let swapped = g.substitute(&roots, |_, l| if l.0 == 0 { y } else { x });
         let mut other = Graph::new(Arc::new(NoRom));
         let (p, q) = (other.input("p", 64), other.input("q", 64));

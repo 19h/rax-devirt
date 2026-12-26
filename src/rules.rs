@@ -20,6 +20,7 @@
 //! term that the original evaluated only under a condition may be evaluated
 //! always only if it cannot fail. See [`Graph::can_fail`].
 
+use crate::polynomial::PolynomialOp;
 use crate::term::{Graph, Known, Node, TermId};
 use crate::word::{self, BinOp, TerOp, UnOp, mask};
 
@@ -69,7 +70,12 @@ pub(crate) fn known_bits(g: &Graph, node: Node, w: u8) -> Known {
             zeros: !value & m,
             ones: value,
         },
-        Node::Leaf { .. } | Node::Load { .. } => none,
+        Node::Leaf { .. } | Node::Load { .. } | Node::Sign { .. } | Node::Float { .. } => none,
+        // Bits 6 and 5 are not used.
+        Node::Raised { .. } => Known {
+            zeros: 0x60,
+            ones: 0,
+        },
         Node::Un { op, a, .. } => {
             let k = g.known(a);
             match op {
@@ -139,6 +145,25 @@ pub(crate) fn known_bits(g: &Graph, node: Node, w: u8) -> Known {
                 BinOp::MulHiS | BinOp::Ashr | BinOp::Eq | BinOp::Ult | BinOp::Slt => none,
             }
         }
+        Node::Polynomial { op, a, b, .. } if op.is_product() => {
+            let (ka, kb) = (g.known(a), g.known(b));
+            let below = trailing_zeros(ka, w) + trailing_zeros(kb, w);
+            // Without carries, the product of numbers of m and n bits has at
+            // most m + n - 1 bits.
+            let above = leading_zeros(ka, w) + leading_zeros(kb, w) + 1;
+            let bits = (2 * w as u32).saturating_sub(above);
+            let from = match op {
+                PolynomialOp::CarrylessProductHigh => w as u32,
+                _ => 0,
+            };
+            // Of the bits from `from` on, those below number `n`.
+            let up_to = |n: u32| low(n.saturating_sub(from).min(w as u32));
+            Known {
+                zeros: (up_to(below) | !up_to(bits)) & m,
+                ones: 0,
+            }
+        }
+        Node::Polynomial { .. } => none,
         Node::Ter { op, b, c, .. } => match op {
             TerOp::Ite => {
                 let (kb, kc) = (g.known(b), g.known(c));

@@ -19,9 +19,11 @@
 
 use crate::cpu::Cpu;
 use crate::fixture::{Fixture, Place};
+use crate::float::{self, Mode};
 use crate::mem::{Image, Memory};
 use crate::micro::{Flag, Flow, Micro, Place as Lane, Reg, Tmp, Uop};
 use crate::model::{ModelError, begin};
+use crate::polynomial::{self, PolynomialOp};
 use crate::segment::SegmentError;
 use crate::term::Rom;
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp, mask};
@@ -436,6 +438,16 @@ fn if_any(bits: u64, all: u64) -> u64 {
     if bits == 0 { 0 } else { all }
 }
 
+/// All bits of the bytes in which any bit is wanted.
+fn whole_bytes(bits: u64) -> u64 {
+    let whole = bits.to_le_bytes().map(|byte| match byte {
+        0 => 0,
+        _ => u8::MAX,
+    });
+
+    u64::from_le_bytes(whole)
+}
+
 /// One instruction on the way back.
 struct Walk<'a> {
     code: &'a Code,
@@ -570,11 +582,11 @@ impl Walk<'_> {
                         self.pin(cond, 1);
                     }
                 }
-                Uop::Pin { src } => {
+                Uop::Pin { src, w } => {
                     // Results that matter are those for this operand. A
                     // condition on it belongs to the path in any case.
                     if external || decisions && self.dependent {
-                        self.pin(src, mask(32));
+                        self.pin(src, mask(w));
                     }
                 }
                 Uop::External { dst, .. } => {
@@ -646,6 +658,55 @@ impl Walk<'_> {
                     let bits = self.result(dst);
                     let copies = if_any(bits & !mask(from), 1 << (from - 1));
                     self.want(a, bits & mask(from) | copies);
+                }
+                Uop::Sign {
+                    dst,
+                    data,
+                    modifier,
+                    ..
+                } => {
+                    let all = if_any(self.result(dst), u64::MAX);
+                    self.want(data, all);
+                    self.want(modifier, all);
+                }
+                Uop::Float {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                }
+                | Uop::Raised {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                } => {
+                    let bits = self.computed(dst);
+                    self.want(mode, if_any(bits, mask(8)));
+
+                    for (operand, w) in [a, b, c].into_iter().zip(op.operand_widths(format)) {
+                        if w > 0 {
+                            self.want(operand, if_any(bits, mask(w)));
+                        }
+                    }
+                }
+                Uop::Polynomial { op, w, dst, a, b } => {
+                    let bits = self.computed(dst);
+                    let bits = match op {
+                        PolynomialOp::CarrylessProduct => up_to(bits),
+                        PolynomialOp::AesSubstitute | PolynomialOp::AesInverseSubstitute => {
+                            whole_bytes(bits)
+                        }
+                        _ => if_any(bits, mask(w)),
+                    };
+                    self.want(a, bits);
+                    self.want(b, bits);
                 }
             }
         }
@@ -810,6 +871,44 @@ impl<'a> Run<'a> {
                 } => (dst, word::concat(n(hi), n(lo), lo_w)),
                 Uop::Zext { dst, a, .. } => (dst, n(a)),
                 Uop::Sext { dst, a, from, to } => (dst, word::sext64(n(a), from) as u64 & mask(to)),
+                Uop::Sign {
+                    dst,
+                    key,
+                    data,
+                    modifier,
+                } => {
+                    let key = self.image.environment().keys[&key];
+
+                    (dst, key.hash(n(data), n(modifier)))
+                }
+                Uop::Float {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                } => {
+                    let mode = Mode(n(mode) as u8);
+
+                    (dst, float::value(op, format, mode, n(a), n(b), n(c)))
+                }
+                Uop::Raised {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                } => {
+                    let mode = Mode(n(mode) as u8);
+                    let raised = float::raised(op, format, mode, n(a), n(b), n(c));
+
+                    (dst, raised.into())
+                }
+                Uop::Polynomial { op, w, dst, a, b } => (dst, polynomial::value(op, w, n(a), n(b))),
                 Uop::Load { dst, addr, size } => (dst, self.load(address(addr), size)),
                 Uop::Store { addr, src, size } => {
                     self.store(address(addr), size, n(src));
@@ -941,6 +1040,7 @@ impl Recording {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::environment::{Environment, KeyName, Signing};
     use crate::fixture::Manifest;
     use crate::mem::Prot;
     use std::path::Path;
@@ -1202,6 +1302,8 @@ mod tests {
             is_call: false,
         };
         micro.check().unwrap();
+        let mut image = Image::new();
+        image.set_environment(Environment::apple(Signing::Arm64e));
         let mut recording = Recording {
             code: vec![Code::new(&micro, 0)],
             steps: vec![0],
@@ -1210,7 +1312,7 @@ mod tests {
             unknown: FxHashMap::default(),
             dependent: FxHashSet::default(),
             wanted: Bits::none(),
-            image: Image::new(),
+            image,
             start: start.clone(),
             end: start.clone(),
         };
@@ -1326,6 +1428,22 @@ mod tests {
         let (from, to) = (half, w);
         all.push((vec![Uop::Zext { dst, a, from, to }], [half, w, w, w]));
         all.push((vec![Uop::Sext { dst, a, from, to }], [half, w, w, w]));
+        if w == 64 {
+            let sign = Uop::Sign {
+                dst,
+                key: KeyName::Ib,
+                data: a,
+                modifier: b,
+            };
+            all.push((vec![sign], [w; 4]));
+        }
+        for op in PolynomialOp::ALL {
+            let b = if op.is_product() { b } else { a };
+            if op.has_width(w) {
+                let of = vec![Uop::Polynomial { op, w, dst, a, b }];
+                all.push((of, [w; 4]));
+            }
+        }
         all
     }
 

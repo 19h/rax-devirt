@@ -68,9 +68,9 @@ pub(super) enum Long {
 
 /// The shift of a lane by an amount in another one.
 #[derive(Clone, Copy)]
-struct SignedShift {
-    is_signed: bool,
-    is_rounding: bool,
+pub(super) struct SignedShift {
+    pub is_signed: bool,
+    pub is_rounding: bool,
 }
 
 fn element_bits(elem: VecElementType) -> u8 {
@@ -127,7 +127,7 @@ pub(super) fn registers(pair: [VReg; 2]) -> Option<[u8; 2]> {
 }
 
 /// Registers, words and lanes.
-impl Arm {
+impl Arm<'_> {
     pub(super) fn vector_register(&mut self, n: u8) -> Vector {
         [0, 1].map(|word| self.build.lane(Reg::v(n, word)))
     }
@@ -227,7 +227,7 @@ impl Arm {
         self.assemble(&vec![value; usize::from(count)])
     }
 
-    fn map(&mut self, shape: Shape, a: Vector, f: impl Fn(&mut Arm, Tmp) -> Tmp) -> Vector {
+    fn map(&mut self, shape: Shape, a: Vector, f: impl Fn(&mut Self, Tmp) -> Tmp) -> Vector {
         let mut lanes = self.lanes(a, shape);
 
         for lane in &mut lanes {
@@ -242,7 +242,7 @@ impl Arm {
         shape: Shape,
         a: Vector,
         b: Vector,
-        f: impl Fn(&mut Arm, Tmp, Tmp) -> Tmp,
+        f: impl Fn(&mut Self, Tmp, Tmp) -> Tmp,
     ) -> Vector {
         let mut lanes = self.lanes(a, shape);
         let others = self.lanes(b, shape);
@@ -260,7 +260,7 @@ impl Arm {
         bits: u8,
         a: Vector,
         b: Vector,
-        f: impl Fn(&mut Arm, Tmp, Tmp) -> Tmp,
+        f: impl Fn(&mut Self, Tmp, Tmp) -> Tmp,
     ) -> Vector {
         let low = f(self, a[0], b[0]);
         let high = if bits > 64 {
@@ -309,7 +309,7 @@ impl Arm {
 }
 
 /// What one lane becomes.
-impl Arm {
+impl Arm<'_> {
     fn distance(&mut self, less: BinOp, a: Tmp, b: Tmp) -> Tmp {
         let is_less = self.build.bin(less, a, b);
         let up = self.build.bin(BinOp::Sub, b, a);
@@ -356,7 +356,7 @@ impl Arm {
 
     /// `a` shifted by the low byte of `amount`, which is a signed number: to
     /// the left if it is positive and to the right if it is negative.
-    fn shift_by_lane(&mut self, kind: SignedShift, a: Tmp, amount: Tmp) -> Tmp {
+    pub(super) fn shift_by_lane(&mut self, kind: SignedShift, a: Tmp, amount: Tmp) -> Tmp {
         let w = self.build.width(a);
         let count = self.build.extract(amount, 0, 8);
         let is_right = self.build.top(count);
@@ -484,7 +484,7 @@ impl Arm {
 }
 
 /// The vector operations of SMIR.
-impl Arm {
+impl Arm<'_> {
     pub(super) fn vector_op(&mut self, kind: &OpKind) -> Result<(), LiftError> {
         use OpKind as K;
 

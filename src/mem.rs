@@ -11,15 +11,24 @@
 //! snapshot with a missing page is found at the first read of it. Writing to a
 //! read-only page is an error too.
 
+use crate::environment::Environment;
 use crate::micro::{Family, LONGEST_INSTRUCTION};
-use crate::term::{Graph, Rom, TermId};
+use crate::term::{Graph, Keys, Rom, TermId};
+use distant::Distant;
+use rax::user::mm::Backing;
 use rustc_hash::FxHashMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
+
+pub(crate) mod distant;
 
 pub const PAGE: usize = 4096;
 const OFFSET: u64 = PAGE as u64 - 1;
 /// Pages that an image from a file may have: 4 GiB.
 const MOST_PAGES: u64 = 1 << 20;
+/// Distant pages that are read to find out whether a range can be: 16 MiB.
+const MOST_COVERED: u64 = 1 << 12;
 
 type Bytes = [u8; PAGE];
 
@@ -88,12 +97,21 @@ impl Isa {
     }
 }
 
-/// The initial memory of a run.
+/// The initial memory of a run, and the rules that its code is executed by.
 #[derive(Clone)]
 pub struct Image {
     isa: Isa,
+    environment: Environment,
     pages: FxHashMap<u64, ImagePage>,
     zero: Arc<Bytes>,
+    /// Ranges in address order, without overlap. A page above goes before what
+    /// is here.
+    distant: Arc<Vec<Distant>>,
+    /// Names for pages that are not mapped.
+    imports: Arc<BTreeMap<u64, String>>,
+    /// Numbers of pages that the program had and that are not here, unless they
+    /// are mapped.
+    absent: Arc<Vec<Range<u64>>>,
 }
 
 impl Default for Image {
@@ -110,13 +128,201 @@ impl Image {
     pub fn for_isa(isa: Isa) -> Image {
         Image {
             isa,
+            environment: Environment::default(),
             pages: FxHashMap::default(),
             zero: Arc::new([0; PAGE]),
+            distant: Arc::default(),
+            imports: Arc::default(),
+            absent: Arc::default(),
         }
     }
 
     pub fn isa(&self) -> Isa {
         self.isa
+    }
+
+    pub fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    /// Only code for AArch64 looks at the environment.
+    pub fn set_environment(&mut self, environment: Environment) {
+        self.environment = environment;
+    }
+
+    /// Give names to pages that stay unmapped. Each stands for something that a
+    /// file takes from a library, at the address that the file's pointers have.
+    pub(crate) fn set_imports(&mut self, names: BTreeMap<u64, String>) {
+        debug_assert!(names.keys().all(|address| address & OFFSET == 0));
+
+        self.imports = Arc::new(names);
+    }
+
+    pub(crate) fn has_imports(&self) -> bool {
+        !self.imports.is_empty()
+    }
+
+    /// The name of what an address stands for, if a file imports it and nothing
+    /// provides it.
+    pub fn import(&self, addr: u64) -> Option<&str> {
+        if self.is_mapped(addr) {
+            return None;
+        }
+
+        self.imports.get(&(addr & !OFFSET)).map(String::as_str)
+    }
+
+    /// Note ranges of whole pages that the program had in its memory and that a
+    /// snapshot of it leaves out. A page that is mapped counts as mapped all the
+    /// same.
+    pub(crate) fn set_absent(&mut self, ranges: Vec<Range<u64>>) -> Result<(), String> {
+        let mut numbers = Vec::new();
+
+        for Range { start, end } in ranges {
+            let is_whole = (start | end) & OFFSET == 0;
+
+            if !is_whole || start >= end || end > self.isa.family().address_end() {
+                return Err(format!("{start:#x}..{end:#x} are no pages of a program"));
+            }
+
+            numbers.push(start / PAGE as u64..end / PAGE as u64);
+        }
+
+        self.absent = Arc::new(numbers);
+
+        Ok(())
+    }
+
+    /// Take the page at `addr` out again, and note that the program had it.
+    pub(crate) fn leave_out(&mut self, addr: u64) {
+        let n = addr / PAGE as u64;
+
+        self.pages.remove(&n);
+        Arc::make_mut(&mut self.absent).push(n..n + 1);
+    }
+
+    /// The addresses of [`Self::set_absent`] together with those of distant
+    /// memory, in order. This is what a snapshot of the image leaves out, apart
+    /// from the pages that the image holds.
+    pub(crate) fn left_out(&self) -> Vec<Range<u64>> {
+        let distant = self.distant.iter().map(Distant::pages);
+        let mut all: Vec<Range<u64>> = self.absent.iter().cloned().chain(distant).collect();
+        all.sort_unstable_by_key(|range| range.start);
+        let mut joined: Vec<Range<u64>> = Vec::new();
+
+        for range in all {
+            match joined.last_mut().filter(|last| last.end >= range.start) {
+                Some(last) => last.end = last.end.max(range.end),
+                None => joined.push(range),
+            }
+        }
+
+        joined
+            .into_iter()
+            .map(|range| range.start * PAGE as u64..range.end * PAGE as u64)
+            .collect()
+    }
+
+    pub(crate) fn has_absent(&self) -> bool {
+        !self.absent.is_empty() || !self.distant.is_empty()
+    }
+
+    /// True if the program had something at this address that the image lacks.
+    pub fn is_absent(&self, addr: u64) -> bool {
+        let n = addr / PAGE as u64;
+        let noted = self.absent.iter().any(|range| range.contains(&n));
+
+        // The rest of a distant range is mapped, unless it cannot be read.
+        (noted || self.distant(n).is_some()) && self.page(n).is_none()
+    }
+
+    /// Map whole pages that stay where they are until something looks at them.
+    /// What is behind them must not change. See [`distant`].
+    pub(crate) fn map_distant(
+        &mut self,
+        start: u64,
+        len: u64,
+        prot: Prot,
+        backing: Backing,
+    ) -> Result<(), String> {
+        Self::page_count(self.isa.family(), start, len)?;
+
+        if (start | len) & OFFSET != 0 {
+            return Err(format!("{len:#x} bytes at {start:#x} are no whole pages"));
+        }
+
+        let numbers = pages(start, len);
+        let ranges = Arc::get_mut(&mut self.distant)
+            .ok_or("memory cannot be added to an image that is in use")?;
+        let at = ranges.partition_point(|range| range.pages().start < numbers.start);
+        let below = at.checked_sub(1).map(|below| ranges[below].pages());
+        let above = ranges.get(at).map(Distant::pages);
+        let overlaps = below.is_some_and(|below| below.end > numbers.start)
+            || above.is_some_and(|above| numbers.end > above.start);
+
+        if overlaps {
+            return Err(format!("{len:#x} bytes at {start:#x} are mapped already"));
+        }
+
+        ranges.insert(at, Distant::new(numbers, prot, backing));
+
+        Ok(())
+    }
+
+    /// Hold the pages that `start .. start + len` touches, so that a snapshot
+    /// has them. If there is an address that nothing can be read from, the
+    /// error is the first one, and nothing changes.
+    pub fn hold(&mut self, start: u64, len: u64) -> Result<(), u64> {
+        if start.checked_add(len).is_none() {
+            return Err(start);
+        }
+
+        let mut distant = Vec::new();
+
+        for n in pages(start, len) {
+            if self.pages.contains_key(&n) {
+                continue;
+            }
+
+            let (bytes, prot) = self.distant_page(n).ok_or(start.max(n * PAGE as u64))?;
+            let bytes = Arc::new(*bytes);
+            distant.push((n, ImagePage { bytes, prot }));
+        }
+
+        self.pages.extend(distant);
+
+        Ok(())
+    }
+
+    pub(crate) fn distant_ranges(&self) -> &[Distant] {
+        &self.distant
+    }
+
+    /// The distant range that a page is in.
+    fn distant(&self, n: u64) -> Option<&Distant> {
+        let after = self
+            .distant
+            .partition_point(|range| range.pages().start <= n);
+
+        self.distant[..after]
+            .last()
+            .filter(|range| range.pages().contains(&n))
+    }
+
+    /// The page with this number.
+    #[inline(always)]
+    fn page(&self, n: u64) -> Option<(&Bytes, Prot)> {
+        match self.pages.get(&n) {
+            Some(page) => Some((&page.bytes, page.prot)),
+            None => self.distant_page(n),
+        }
+    }
+
+    #[cold]
+    fn distant_page(&self, n: u64) -> Option<(&Bytes, Prot)> {
+        let range = self.distant(n)?;
+
+        Some((range.page(n)?, range.prot()))
     }
 
     /// Validate a span before allocating either its pages or its word schema.
@@ -162,6 +368,11 @@ impl Image {
     /// mapped already keep their contents and may be used for `prot` as well.
     pub fn map_zero(&mut self, start: u64, len: u64, prot: Prot) {
         for n in pages(start, len) {
+            if self.distant(n).is_some() {
+                // A page that cannot be read becomes one of zeros.
+                let _unreadable = self.hold(n * PAGE as u64, 1);
+            }
+
             let page = self.pages.entry(n).or_insert_with(|| ImagePage {
                 bytes: self.zero.clone(),
                 prot,
@@ -175,14 +386,7 @@ impl Image {
     /// nothing and returns the first unmapped address if there is one. A range
     /// that wraps is not mapped.
     pub fn write(&mut self, start: u64, bytes: &[u8]) -> Result<(), u64> {
-        if start.checked_add(bytes.len() as u64).is_none() {
-            return Err(start);
-        }
-        for n in pages(start, bytes.len() as u64) {
-            if !self.pages.contains_key(&n) {
-                return Err(start.max(n * PAGE as u64));
-            }
-        }
+        self.hold(start, bytes.len() as u64)?;
         let mut addr = start;
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -204,15 +408,32 @@ impl Image {
     }
 
     pub fn is_mapped(&self, addr: u64) -> bool {
-        self.pages.contains_key(&(addr / PAGE as u64))
+        self.prot(addr).is_some()
     }
 
     /// Protection of the page that holds `addr`, if it is mapped.
     pub fn prot(&self, addr: u64) -> Option<Prot> {
-        Some(self.pages.get(&(addr / PAGE as u64))?.prot)
+        let n = addr / PAGE as u64;
+
+        match self.pages.get(&n) {
+            Some(page) => Some(page.prot),
+            None => self.distant(n).map(Distant::prot),
+        }
     }
 
-    /// Mapped pages in address order, with their contents.
+    /// Contents of a page, by any address in it.
+    pub(crate) fn page_bytes(&self, addr: u64) -> Option<&[u8; PAGE]> {
+        Some(self.page(addr / PAGE as u64)?.0)
+    }
+
+    /// True if the page holds nothing but the zeros it was mapped with.
+    pub(crate) fn is_untouched(&self, bytes: &[u8; PAGE]) -> bool {
+        std::ptr::eq(bytes, &*self.zero)
+    }
+
+    /// The pages that the image holds, in address order, with their contents.
+    /// These are all that are mapped, unless the image is that of a program
+    /// that runs and shares its libraries with others.
     pub fn pages(&self) -> Vec<(u64, Prot, &[u8; PAGE])> {
         let mut all: Vec<_> = self
             .pages
@@ -224,8 +445,9 @@ impl Image {
     }
 
     fn byte(&self, addr: u64) -> Option<u8> {
-        let page = self.pages.get(&(addr / PAGE as u64))?;
-        Some(page.bytes[(addr & OFFSET) as usize])
+        let (bytes, _) = self.page(addr / PAGE as u64)?;
+
+        Some(bytes[(addr & OFFSET) as usize])
     }
 }
 
@@ -242,8 +464,9 @@ impl Rom for Image {
     fn load(&self, addr: u64, size: u8) -> Option<u64> {
         let at = (addr & OFFSET) as usize;
         if at + size as usize <= PAGE {
-            let page = self.pages.get(&(addr / PAGE as u64))?;
-            return Some(get(&page.bytes, at, size));
+            let (bytes, _) = self.page(addr / PAGE as u64)?;
+
+            return Some(get(bytes, at, size));
         }
         let mut value = 0;
         for i in 0..size as u64 {
@@ -257,15 +480,22 @@ impl Rom for Image {
         let before = size as u64 - 1;
         let missing = (0..=before)
             .map(|i| addr.wrapping_add(i))
-            .find(|&a| !self.is_mapped(a))
+            .find(|&a| self.page(a / PAGE as u64).is_none())
             .expect("the load does not fail");
-        if missing < addr {
-            // The access wraps around the end of the address space.
+        let n = missing / PAGE as u64;
+
+        // The access wraps around the end of the address space, or there is a
+        // distant page that cannot be read.
+        if missing < addr || self.distant(n).is_some() {
             return (addr, addr);
         }
-        let n = missing / PAGE as u64;
-        let below = self.pages.keys().filter(|&&p| p < n).max();
-        let above = self.pages.keys().filter(|&&p| p > n).min();
+
+        let distant = self.distant.iter().map(Distant::pages);
+        let ends = distant.clone().map(|range| range.end - 1);
+        let starts = distant.map(|range| range.start);
+        let held = self.pages.keys().copied();
+        let below = held.clone().chain(ends).filter(|&p| p < n).max();
+        let above = held.chain(starts).filter(|&p| p > n).min();
         let first = below.map_or(0, |p| (p + 1) * PAGE as u64);
         let last = above.map_or(u64::MAX, |p| p * PAGE as u64 - 1);
         (first.saturating_sub(before), last)
@@ -273,10 +503,19 @@ impl Rom for Image {
 
     fn covers(&self, first: u64, last: u64) -> bool {
         let (first, last) = (first / PAGE as u64, last / PAGE as u64);
-        // A range with more pages than there are is not covered.
-        last.checked_sub(first)
-            .is_some_and(|n| n < self.pages.len() as u64)
-            && (first..=last).all(|n| self.pages.contains_key(&n))
+        // A range with more pages than there are is not covered. To look at a
+        // distant page takes time and memory, so there is an end to that too.
+        let most = match self.distant.is_empty() {
+            true => self.pages.len() as u64,
+            false => MOST_COVERED,
+        };
+
+        last.checked_sub(first).is_some_and(|n| n < most)
+            && (first..=last).all(|n| self.page(n).is_some())
+    }
+
+    fn keys(&self) -> Keys {
+        self.environment().keys.clone()
     }
 }
 
@@ -310,6 +549,12 @@ struct Page {
     code: [u64; PAGE / 64],
     /// Present once a symbolic value has been stored to the page.
     cells: Option<Box<[Cell; PAGE]>>,
+}
+
+impl Page {
+    fn is_stored(&self) -> bool {
+        self.stored.iter().any(|&bits| bits != 0)
+    }
 }
 
 /// A store, with what was there before.
@@ -474,11 +719,30 @@ impl Memory {
         let mut image = (*self.image).clone();
         for (n, &at) in &self.index {
             let page = &self.pages[at as usize];
-            if page.stored.iter().any(|&bits| bits != 0) {
-                image.pages.get_mut(n).unwrap().bytes = Arc::new(page.bytes);
+            if page.is_stored() {
+                let bytes = Arc::new(page.bytes);
+                let prot = Prot {
+                    write: page.writable,
+                    exec: page.executable,
+                };
+                image.pages.insert(*n, ImagePage { bytes, prot });
             }
         }
         image
+    }
+
+    /// Addresses of the pages in which this memory can differ from another one
+    /// that began with the same distant memory: those that the image holds, and
+    /// those that the run has stored to.
+    pub(crate) fn changeable_pages(&self) -> BTreeSet<u64> {
+        let held = self.image.pages.keys().copied();
+        let stored = self
+            .index
+            .iter()
+            .filter(|&(_, &at)| self.pages[at as usize].is_stored())
+            .map(|(&n, _)| n);
+
+        held.chain(stored).map(|n| n * PAGE as u64).collect()
     }
 
     /// Position in `pages` of the page that holds `addr`.
@@ -497,12 +761,12 @@ impl Memory {
         let at = match self.index.get(&n) {
             Some(&at) => at,
             None => {
-                let page = self.image.pages.get(&n)?;
+                let (bytes, prot) = self.image.page(n)?;
                 let at = u32::try_from(self.pages.len()).expect("too many pages");
                 self.pages.push(Box::new(Page {
-                    bytes: *page.bytes,
-                    writable: page.prot.write,
-                    executable: page.prot.exec,
+                    bytes: *bytes,
+                    writable: prot.write,
+                    executable: prot.exec,
                     stored: [0; PAGE / 64],
                     code: [0; PAGE / 64],
                     cells: None,
@@ -755,7 +1019,7 @@ impl Memory {
         let n = addr / PAGE as u64;
         match self.index.get(&n) {
             Some(&at) => Some(&self.pages[at as usize].bytes),
-            None => Some(&self.image.pages.get(&n)?.bytes),
+            None => Some(self.image.page(n)?.0),
         }
     }
 

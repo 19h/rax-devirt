@@ -14,6 +14,7 @@
 //! A translation reads every register first and writes each register and flag at
 //! most once, at the end. Loads and stores stay in program order.
 
+use crate::environment::Environment;
 use crate::mem::Isa;
 use crate::micro::{External, Fault, Flag, Flow, Malformed, Micro, Place, Reg, Tmp, Transfer, Uop};
 use crate::word::{self, BinOp, FlagRule, TerOp, UnOp, mask};
@@ -60,14 +61,26 @@ pub fn translate(pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
     translate_in(Isa::X86_64, pc, code)
 }
 
-/// Translate for the same processor as the guest interpreter.
+/// Translate for the same processor as the guest interpreter, in the default
+/// [`Environment`].
 pub fn translate_in(isa: Isa, pc: u64, code: &[u8]) -> Result<Micro, LiftError> {
+    translate_for(isa, &Environment::default(), pc, code)
+}
+
+/// Translate for a program with this environment, which only code for AArch64
+/// depends on. The result holds for a run of an image with the same one.
+pub fn translate_for(
+    isa: Isa,
+    environment: &Environment,
+    pc: u64,
+    code: &[u8],
+) -> Result<Micro, LiftError> {
     if code.is_empty() {
         return Err(LiftError::NoCode);
     }
 
     match isa {
-        Isa::Aarch64 => aarch64::translate(pc, code),
+        Isa::Aarch64 => aarch64::translate(environment, pc, code),
         Isa::I386 | Isa::X86_64 => translate_x86(isa, pc, code),
     }
 }
@@ -1240,7 +1253,7 @@ impl Build {
             } => {
                 for v in [leaf, subleaf] {
                     let src = self.read(*v, 32)?;
-                    self.ops.push(Uop::Pin { src });
+                    self.ops.push(Uop::Pin { src, w: 32 });
                 }
                 self.external(*dst_eax, External::CpuidEax)?;
                 self.external(*dst_ebx, External::CpuidEbx)?;
@@ -2105,7 +2118,7 @@ fn visit(op: &mut Uop, f: &mut dyn FnMut(&mut Tmp, bool)) {
         | Uop::GetFlag { dst, .. }
         | Uop::Undef { dst, .. }
         | Uop::External { dst, .. } => f(dst, true),
-        Uop::Set { src, .. } | Uop::Pin { src } => f(src, false),
+        Uop::Set { src, .. } | Uop::Pin { src, .. } => f(src, false),
         Uop::SetFlag { rule, a, b, c, .. } => {
             f(a, false);
             match rule {
@@ -2127,7 +2140,7 @@ fn visit(op: &mut Uop, f: &mut dyn FnMut(&mut Tmp, bool)) {
             f(a, false);
             f(dst, true);
         }
-        Uop::Bin { dst, a, b, .. } => {
+        Uop::Bin { dst, a, b, .. } | Uop::Polynomial { dst, a, b, .. } => {
             f(a, false);
             f(b, false);
             f(dst, true);
@@ -2141,6 +2154,44 @@ fn visit(op: &mut Uop, f: &mut dyn FnMut(&mut Tmp, bool)) {
         Uop::Concat { dst, hi, lo, .. } => {
             f(hi, false);
             f(lo, false);
+            f(dst, true);
+        }
+        Uop::Sign {
+            dst,
+            data,
+            modifier,
+            ..
+        } => {
+            f(data, false);
+            f(modifier, false);
+            f(dst, true);
+        }
+        Uop::Float {
+            dst,
+            op,
+            format,
+            mode,
+            a,
+            b,
+            c,
+        }
+        | Uop::Raised {
+            dst,
+            op,
+            format,
+            mode,
+            a,
+            b,
+            c,
+        } => {
+            f(mode, false);
+
+            for (operand, w) in [a, b, c].into_iter().zip(op.operand_widths(*format)) {
+                if w > 0 {
+                    f(operand, false);
+                }
+            }
+
             f(dst, true);
         }
         Uop::Load { dst, addr, .. } => {

@@ -363,6 +363,7 @@ fn random_inputs_stay_within_the_limits() {
         reg: Vec::new(),
         mem: Some(DATA),
         size: 8,
+        format: None,
         fields: vec![Field {
             name: "n".into(),
             at: 0,

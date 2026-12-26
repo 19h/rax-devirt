@@ -19,13 +19,14 @@ path = "src/main.rs"
 
 [dependencies]
 # RAX is the only decoder, executor and lifter. Pinned by commit in DESIGN.md:
-# 1999684dc1b2b586182e299fc46a5f9a8d252c01. The JIT stays out: single steps
-# never use it, and no recorded value may come from it. The Linux personality
-# is what `capture` runs programs with.
+# 945cbb7e13c961a64ccf4802cde7c7ae8b9431da. The JIT stays out: single steps
+# never use it, and no recorded value may come from it. The Linux and Darwin
+# personalities are what `capture` runs programs with.
 rax = { path = "../rax4", default-features = false, features = [
     "guest-x86_64",
     "guest-arm",
     "user-linux",
+    "user-darwin",
 ] }
 # Exactly one Z3 backend may be selected. With none or several, z3-sys falls
 # back to pkg-config and would link whatever the host has installed.

@@ -8,6 +8,7 @@ mod javascript;
 mod packed;
 
 use super::program::{Block, Expression, Program, Route};
+use crate::decimal;
 use crate::fixture::Word;
 use std::fmt::{self, Write};
 
@@ -60,21 +61,28 @@ impl Module {
             self.tables(&program.tables)?;
         }
 
+        for (&name, key) in &program.keys() {
+            let constant = expressions::key_constant(name);
+
+            writeln!(self.code, "\n/// The key that the guest calls {name}.")?;
+            writeln!(self.code, "const {constant}: (u64, u64) =")?;
+            writeln!(self.code, "    ({:#x}, {:#x});", key.high, key.low)?;
+        }
+
         if self.code[body..].contains("word::") {
-            let operations = include_str!("../word.rs");
-            let definitions = operations.split("#[cfg(test)]").next().unwrap();
+            self.module("word", include_str!("../word.rs"))?;
+        }
 
-            writeln!(self.code, "\npub mod word {{")?;
+        if self.code[body..].contains("signature::") {
+            self.module("signature", include_str!("../signature.rs"))?;
+        }
 
-            for line in definitions.trim_end().lines() {
-                if line.is_empty() {
-                    writeln!(self.code)?;
-                } else {
-                    writeln!(self.code, "    {line}")?;
-                }
-            }
+        if self.code[body..].contains("float::") {
+            self.module("float", include_str!("../float.rs"))?;
+        }
 
-            writeln!(self.code, "}}")?;
+        if self.code[body..].contains("polynomial::") {
+            self.module("polynomial", include_str!("../polynomial.rs"))?;
         }
 
         if !self.data.is_empty() {
@@ -85,13 +93,35 @@ impl Module {
 
         Ok(())
     }
+
+    /// Embed a module of this crate that depends on nothing else, without its
+    /// tests.
+    fn module(&mut self, name: &str, source: &str) -> fmt::Result {
+        let definitions = source.split("#[cfg(test)]").next().unwrap();
+
+        writeln!(self.code, "\npub mod {name} {{")?;
+
+        for line in definitions.trim_end().lines() {
+            if line.is_empty() {
+                writeln!(self.code)?;
+            } else {
+                writeln!(self.code, "    {line}")?;
+            }
+        }
+
+        writeln!(self.code, "}}")
+    }
 }
 
 fn schema(out: &mut String, name: &str, words: &[Word]) -> fmt::Result {
     writeln!(out, "\npub const {name}: &[(&str, u8)] = &[")?;
 
     for word in words {
-        writeln!(out, "    ({:?}, {}),", word.name, word.width)?;
+        let note = match word.format {
+            None => String::new(),
+            Some(format) => format!(" // bits of {}", decimal::format_name(format)),
+        };
+        writeln!(out, "    ({:?}, {}),{note}", word.name, word.width)?;
     }
 
     writeln!(out, "];")

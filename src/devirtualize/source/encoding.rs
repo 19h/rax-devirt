@@ -70,6 +70,24 @@ fn template(expression: Expression) -> Expression {
         Expression::ExtendSign { from, to, .. } => Expression::ExtendSign { input: 0, from, to },
         Expression::Divide { divisor, .. } => Expression::Divide { input: 0, divisor },
         Expression::Lookup { bytes, .. } => Expression::Lookup { address: 0, bytes },
+        Expression::Sign { key, .. } => Expression::Sign {
+            key,
+            data: 0,
+            modifier: 0,
+        },
+        Expression::Float { what, .. } => Expression::Float {
+            what,
+            operands: [0; 3],
+        },
+        Expression::Raised { what, .. } => Expression::Raised {
+            what,
+            operands: [0; 3],
+        },
+        Expression::Polynomial { op, width, .. } => Expression::Polynomial {
+            op,
+            width,
+            operands: [0; 2],
+        },
     }
 }
 

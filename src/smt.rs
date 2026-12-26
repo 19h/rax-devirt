@@ -19,7 +19,11 @@
 //!
 //! Loads from small tables become a choice between their entries. The contents
 //! of larger ones are left open and filled in as models ask for them. Each fact
-//! that is added is true of the image, so *Unsat* is right at any point.
+//! that is added is true of the image, so *Unsat* is right at any point. The
+//! hash in a signature is treated in the same way: it can be anything that is
+//! the same for the same operands, until a model asks for one in particular.
+//! So are the results of floating-point operations that z3 does not have, see
+//! `smt/float.rs`.
 //!
 //! A question that is not too large is first asked in a more general form, see
 //! [`crate::general`]. Only *Unsat* is taken from there.
@@ -37,9 +41,15 @@
 //! the default this takes a hundred threads at once, or tens of thousands one
 //! after the other.
 
+mod float;
+mod polynomial;
+
+use crate::environment::KeyName;
+use crate::float::Calculation;
 use crate::general::{generalize, is_product};
 use crate::term::{Graph, LeafId, NoRom, Node, TermId};
 use crate::word::{BinOp, TerOp, UnOp, mask};
+use float::{Floats, Operand};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Condvar, Mutex, Once};
 use z3::ast::{BV, Bool};
@@ -305,7 +315,7 @@ fn guess(g: &Graph, wanted: &[TermId], near: &[u64]) -> Option<Vec<u64>> {
     None
 }
 
-/// The variables below products of long words.
+/// The variables below products of long words and floating-point arithmetic.
 fn factors(g: &Graph, wanted: &[TermId]) -> BTreeSet<LeafId> {
     let live = g.cone(wanted.iter().copied());
     let nodes = (0..live.len()).filter(|&i| live[i]);
@@ -426,13 +436,23 @@ pub fn size(g: &Graph, wanted: &[TermId]) -> u64 {
                 _ => 10,
             }
         }
+        // The word, a fact about it, and a comparison with each of the others.
+        Node::Sign { .. } | Node::Raised { .. } => 8 + 6 * COMPARED_RESULTS as u64,
+        // The cases that make up a result, or the same as above.
+        Node::Float { .. } => 200 + 2 * loads,
+        Node::Polynomial { op, w, .. } => polynomial::size(op, w) + loads,
     };
     // Each condition is compared with 1, and has to have a value.
     nodes.map(each).sum::<u64>() + 3 * wanted.len() as u64
 }
 
-fn new_solver(limits: &Limits) -> Solver {
-    let solver = Solver::new_for_logic("QF_BV").expect("z3 knows QF_BV");
+/// A solver for words, or for words and floating-point numbers.
+fn new_solver(limits: &Limits, has_floats: bool) -> Solver {
+    let logic = match has_floats {
+        true => "QF_BVFP",
+        false => "QF_BV",
+    };
+    let solver = Solver::new_for_logic(logic).expect("z3 knows both");
     let mut params = Params::new();
     params.set_u32("rlimit", limits.work);
     params.set_u32("timeout", limits.seconds.saturating_mul(1000));
@@ -451,13 +471,19 @@ fn new_solver(limits: &Limits) -> Solver {
 }
 
 fn search(g: &Graph, wanted: &[TermId], limits: &Limits) -> Answer {
-    let solver = new_solver(limits);
     let mut e = Encoder::new(g, wanted);
+    let solver = new_solver(limits, e.floats.is_used());
     for &t in wanted {
         solver.assert(is_one(e.value(t)));
         if let Some(fails) = &e.fails[t.index()] {
             solver.assert(fails.not());
         }
+    }
+    for fact in e.floats.facts() {
+        solver.assert(fact);
+    }
+    for fact in e.equal_results() {
+        solver.assert(fact);
     }
     for _ in 0..=limits.rounds {
         match solver.check() {
@@ -480,12 +506,19 @@ fn search(g: &Graph, wanted: &[TermId], limits: &Limits) -> Answer {
         if matches!(g.eval(wanted, &leaves), Ok(v) if v.iter().all(|&v| v == 1)) {
             return Answer::Sat(leaves);
         }
-        // The model must have guessed the contents of memory wrong somewhere.
+        // The model must have guessed the contents of memory, a hash or another
+        // result wrong somewhere.
         let mut news = Vec::new();
         for load in &mut e.open {
             let addr = read(&load.addr);
             if !load.known.contains(&addr) {
                 news.push(load.fact(g, addr));
+            }
+        }
+        for result in &mut e.results {
+            let operands: Vec<u64> = result.operands.iter().map(read).collect();
+            if result.known.insert(operands.clone()) {
+                news.push(result.fact(g, &operands));
             }
         }
         assert!(
@@ -496,10 +529,8 @@ fn search(g: &Graph, wanted: &[TermId], limits: &Limits) -> Answer {
             solver.assert(fact);
         }
     }
-    Answer::Unknown(format!(
-        "table contents still open after {} rounds",
-        limits.rounds
-    ))
+    let open = e.open_parts();
+    Answer::Unknown(format!("{open} still open after {} rounds", limits.rounds))
 }
 
 fn is_one(bit: &BV) -> Bool {
@@ -545,6 +576,68 @@ impl OpenLoad {
     }
 }
 
+/// A function that is not written down for z3.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Function {
+    Hash(KeyName),
+    Float(Calculation),
+    Raised(Calculation),
+}
+
+impl Function {
+    fn value(self, g: &Graph, operands: &[u64]) -> u64 {
+        let padded = [0, 1, 2].map(|n| operands.get(n).copied().unwrap_or(0));
+
+        match self {
+            Function::Hash(key) => g.keys()[&key].hash(operands[0], operands[1]),
+            Function::Float(what) => what.value(padded),
+            Function::Raised(what) => what.raised(padded).into(),
+        }
+    }
+}
+
+/// A result that z3 knows nothing about but what it has been told.
+struct OpenResult {
+    function: Function,
+    operands: Vec<BV>,
+    value: BV,
+    /// Operands for which the solver has been told the value.
+    known: BTreeSet<Vec<u64>>,
+}
+
+impl OpenResult {
+    /// The value for these operands.
+    fn fact(&self, g: &Graph, operands: &[u64]) -> Bool {
+        let value = self.function.value(g, operands);
+        let same_operands: Vec<Bool> = self
+            .operands
+            .iter()
+            .zip(operands)
+            .map(|(operand, &number)| operand.eq(BV::from_u64(number, operand.get_size())))
+            .collect();
+        let same_value = self.value.eq(BV::from_u64(value, self.value.get_size()));
+
+        Bool::and(&same_operands).implies(&same_value)
+    }
+
+    /// Equal operands give equal values.
+    fn is_function(&self, other: &OpenResult) -> Bool {
+        let same_operands: Vec<Bool> = self
+            .operands
+            .iter()
+            .zip(&other.operands)
+            .map(|(operand, other)| operand.eq(other))
+            .collect();
+        let same_value = self.value.eq(&other.value);
+
+        Bool::and(&same_operands).implies(&same_value)
+    }
+}
+
+/// Most open results that are compared with each other from the start. For
+/// more, z3 is only told about the values that come up.
+const COMPARED_RESULTS: usize = 32;
+
 /// Loads with at most this many address bits that are not known are written
 /// down as a table.
 const TABLE_BITS: u32 = 10;
@@ -557,6 +650,8 @@ struct Encoder<'g> {
     fails: Vec<Option<Bool>>,
     leaves: Vec<(LeafId, BV)>,
     open: Vec<OpenLoad>,
+    results: Vec<OpenResult>,
+    floats: Floats,
 }
 
 impl<'g> Encoder<'g> {
@@ -568,12 +663,14 @@ impl<'g> Encoder<'g> {
             fails: vec![None; live.len()],
             leaves: Vec::new(),
             open: Vec::new(),
+            results: Vec::new(),
+            floats: Floats::default(),
         };
         for (i, _) in live.iter().enumerate().filter(|(_, live)| **live) {
             let t = TermId::from_index(i);
             let (value, fails) = match g.node(t) {
                 Node::Load { addr, size } => e.load(addr, size),
-                node => (e.encode(node), e.failure(node)),
+                node => (e.encode(t, node), e.failure(node)),
             };
             debug_assert_eq!(value.get_size(), g.width(t) as u32);
             e.values[i] = Some(value);
@@ -618,7 +715,7 @@ impl<'g> Encoder<'g> {
         fails
     }
 
-    fn encode(&mut self, node: Node) -> BV {
+    fn encode(&mut self, t: TermId, node: Node) -> BV {
         match node {
             Node::Const { w, value } => BV::from_u64(value, w as u32),
             Node::Leaf { w, leaf } => {
@@ -638,7 +735,89 @@ impl<'g> Encoder<'g> {
             Node::Zext { a, w } => self.value(a).zero_ext((w - self.g.width(a)) as u32),
             Node::Sext { a, w } => self.value(a).sign_ext((w - self.g.width(a)) as u32),
             Node::Load { .. } => unreachable!("see `load`"),
+            Node::Sign {
+                key,
+                data,
+                modifier,
+            } => self.open_result(t, Function::Hash(key), &[data, modifier]),
+            Node::Float { what, a, b, c } => {
+                let terms = &[a, b, c][..what.operands()];
+                let operands: Vec<Operand> = terms
+                    .iter()
+                    .map(|&term| Operand {
+                        term,
+                        bits: self.value(term).clone(),
+                        constant: self.g.as_const(term),
+                    })
+                    .collect();
+                let known = self.floats.encode(what, &operands, t);
+
+                known.unwrap_or_else(|| self.open_result(t, Function::Float(what), terms))
+            }
+            Node::Raised { what, a, b, c } => {
+                let terms = &[a, b, c][..what.operands()];
+
+                self.open_result(t, Function::Raised(what), terms)
+            }
+            Node::Polynomial { op, w, a, b } => {
+                polynomial::encode(op, w, self.value(a), self.value(b))
+            }
         }
+    }
+
+    /// A variable for the term `t`, whose value z3 is told when it asks.
+    fn open_result(&mut self, t: TermId, function: Function, operands: &[TermId]) -> BV {
+        let n = self.results.len();
+        let value = BV::new_const(format!("result{n}"), self.g.width(t).into());
+        let operands = operands.iter().map(|&operand| self.value(operand).clone());
+        let operands = operands.collect();
+        self.results.push(OpenResult {
+            function,
+            operands,
+            value: value.clone(),
+            known: BTreeSet::new(),
+        });
+
+        value
+    }
+
+    /// That results of one function are equal if their operands are, unless
+    /// there are many.
+    fn equal_results(&self) -> Vec<Bool> {
+        let mut facts = Vec::new();
+
+        if self.results.len() > COMPARED_RESULTS {
+            return facts;
+        }
+
+        for (n, result) in self.results.iter().enumerate() {
+            let earlier = self.results[..n].iter();
+            let same_function = earlier.filter(|other| other.function == result.function);
+
+            facts.extend(same_function.map(|other| result.is_function(other)));
+        }
+
+        facts
+    }
+
+    /// What z3 could still be told about.
+    fn open_parts(&self) -> String {
+        let is_hash = |result: &OpenResult| matches!(result.function, Function::Hash(_));
+        let mut parts = Vec::new();
+
+        if !self.open.is_empty() {
+            parts.push("table contents");
+        }
+
+        if self.results.iter().any(is_hash) {
+            parts.push("signatures");
+        }
+
+        if !self.results.iter().all(is_hash) {
+            parts.push("floating-point results");
+        }
+
+        parts.join(" and ")
     }
 
     fn load(&mut self, addr: TermId, size: u8) -> (BV, Option<Bool>) {
@@ -764,7 +943,9 @@ fn ter(op: TerOp, w: u32, a: &BV, b: &BV, c: &BV) -> BV {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::environment::{Environment, Signing};
     use crate::mem::{Image, Prot};
+    use crate::polynomial::PolynomialOp;
     use crate::word::{self, mask};
     use std::collections::HashSet;
     use std::process::Command;
@@ -871,6 +1052,24 @@ mod tests {
                 cases.push((t, a));
                 let t = g.intern(Node::Sext { a: hi, w: to });
                 cases.push((t, word::sext64(a, w) as u64 & mask(to)));
+            }
+            for op in PolynomialOp::ALL.into_iter().filter(|op| op.has_width(w)) {
+                for _ in 0..20 {
+                    let a = next(&mut seed) & m;
+                    let b = if op.is_product() {
+                        next(&mut seed) & m
+                    } else {
+                        a
+                    };
+                    let (ta, tb) = (g.constant(w, a), g.constant(w, b));
+                    let t = g.intern(Node::Polynomial {
+                        op,
+                        w,
+                        a: ta,
+                        b: tb,
+                    });
+                    cases.push((t, crate::polynomial::value(op, w, a, b)));
+                }
             }
             z3::with_z3_config(&Config::new(), || {
                 let roots: Vec<TermId> = cases.iter().map(|c| c.0).collect();
@@ -1089,6 +1288,77 @@ mod tests {
             prove_equal(&mut g, &[], entry, x, &limits),
             Proof::Refuted(_)
         ));
+    }
+
+    fn signing() -> Graph {
+        let mut image = Image::new();
+        image.set_environment(Environment::apple(Signing::Arm64e));
+
+        Graph::new(Arc::new(image))
+    }
+
+    #[test]
+    fn hashes_are_filled_in_on_demand() {
+        let mut g = signing();
+        let x = g.input("x", 64);
+        let context = g.constant(64, 0x1234);
+        let hash = g.sign(KeyName::Ib, x, context);
+        let key = g.keys()[&KeyName::Ib];
+        let limits = Limits::default();
+
+        let mut is_below_8_and_gives = |data: u64| {
+            let value = g.constant(64, key.hash(data, 0x1234));
+            let end = g.constant(64, 8);
+            let below = g.bin(BinOp::Ult, x, end);
+            let same = g.bin(BinOp::Eq, hash, value);
+
+            solve(&g, &[below, same], &limits)
+        };
+
+        assert_eq!(is_below_8_and_gives(5), Answer::Sat(vec![5]));
+        assert_eq!(is_below_8_and_gives(9), Answer::Unsat);
+
+        // One question for each value that x can have, and too few rounds.
+        let short = Limits {
+            rounds: 3,
+            ..limits
+        };
+        let value = g.constant(64, key.hash(9, 0x1234));
+        let end = g.constant(64, 8);
+        let below = g.bin(BinOp::Ult, x, end);
+        let same = g.bin(BinOp::Eq, hash, value);
+        let answer = solve(&g, &[below, same], &short);
+
+        let Answer::Unknown(why) = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(why, "signatures still open after 3 rounds");
+    }
+
+    /// Two ways to write the operands, which z3 has to find equal. Under
+    /// another key nothing is known about the values.
+    #[test]
+    fn equal_operands_have_equal_hashes() {
+        let mut g = signing();
+        let [x, y] = ["x", "y"].map(|name| g.input(name, 64));
+        let both = g.bin(BinOp::And, x, y);
+        let any = g.bin(BinOp::Or, x, y);
+        let twice = g.bin(BinOp::Add, both, any);
+        let sum = g.bin(BinOp::Add, x, y);
+        assert_ne!(twice, sum, "no rule knows this one");
+
+        let first = g.sign(KeyName::Ib, twice, x);
+        let second = g.sign(KeyName::Ib, sum, x);
+        let other = g.sign(KeyName::Db, sum, x);
+        let limits = Limits::default();
+
+        assert!(prove_equal(&mut g, &[], first, second, &limits).is_proved());
+
+        let Proof::Refuted(at) = prove_equal(&mut g, &[], first, other, &limits) else {
+            panic!("the keys differ");
+        };
+        let values = g.eval(&[first, other], &at).unwrap();
+        assert_ne!(values[0], values[1]);
     }
 
     #[test]
@@ -1631,7 +1901,7 @@ mod tests {
         let limits = Limits::default();
         let word = |v: u64| BV::from_u64(v, 32);
         z3::with_z3_config(&Config::new(), || {
-            let solver = new_solver(&limits);
+            let solver = new_solver(&limits, false);
             let set_memory = |most: u32| {
                 let mut params = Params::new();
                 params.set_u32("max_memory", most);
@@ -1654,7 +1924,7 @@ mod tests {
         // The incremental solver fails for integers, too. The other one, which
         // knows them, is not asked.
         z3::with_z3_config(&Config::new(), || {
-            let solver = new_solver(&limits);
+            let solver = new_solver(&limits, false);
             solver.assert(BV::new_const("x", 32).bvult(word(10)));
             assert_eq!(solver.check(), SatResult::Sat);
             solver.assert(Int::new_const("n").gt(Int::from_i64(5)));

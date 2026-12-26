@@ -740,6 +740,7 @@ mod tests {
             reg: vec![reg.into()],
             mem: None,
             size: 4,
+            format: None,
             fields: Vec::new(),
         };
         fixture.manifest.input = vec![place("x", "rdi"), place("y", "r8")];

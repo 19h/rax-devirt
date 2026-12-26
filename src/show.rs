@@ -18,6 +18,12 @@
 //! | `a < b`, `a <= b`, `a <s b`, `a <=s b` | Comparisons of unsigned and of signed words. |
 //! | `clz(a)`, `ctz(a)` | The number of zeros above the highest 1, and below the lowest. If there is no 1, the width. |
 //! | `parityeven(a)` | 1 if the lowest byte has an even number of ones. |
+//! | `hash_ib(a, b)` | The 64-bit hash of two 64-bit words under the key IB, which signatures are made of. See [`crate::signature`]. |
+//! | `f64_add(a, 1.5)` | A floating-point operation on the bits of numbers, see [`crate::float::FloatOp`]. It begins with the format of the operands, or of the result if they are integers: `f16`, `bf16`, `f32` or `f64`. A finite number that is an operand is decimal, with a point or an exponent. |
+//! | `f64_add_up(a, b)` | The same in another way than to the nearest number: `_up`, `_down`, `_truncated`, `_away`, `_odd`. `_flush`, `_flush_half`, `_default_nan` and `_alternative_half` are the other choices in [`crate::float::Mode`]. |
+//! | `flags_f64_add(a, b)` | The exceptions that the operation notes in FPSR, 8 bits. |
+//! | `carryless_product(a, b)`, `carryless_product_high(a, b)` | Lower and upper half of a product in which nothing carries from one bit to the next. |
+//! | `aes_substitute(a)`, `aes_mix(a)` | What SubBytes and MixColumns of AES make of 32 bits, a column of its state with the first byte lowest. `aes_inverse_substitute` and `aes_inverse_mix` undo it. See [`crate::polynomial`]. |
 //! | `t1`, `t2` | Expressions that are used more than once. They are defined on lines of their own, or after `where`. |
 //!
 //! Names with `@` are values that the instruction at that step left undefined
@@ -34,7 +40,9 @@
 //! hexadecimal, but the last ones before `2^w` are written as `-1`, `-2` and so
 //! on.
 
+use crate::decimal;
 use crate::divide::{quotient, shifted};
+use crate::float::Calculation;
 use crate::term::{Graph, LeafId, LeafKind, Node, TermId};
 use crate::word::{self, BinOp, TerOp, UnOp};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -287,6 +295,30 @@ fn number(w: u8, value: u64) -> String {
     }
 }
 
+/// The operands of a floating-point operation. Finite numbers are decimal.
+fn float_operands(
+    g: &Graph,
+    what: Calculation,
+    operands: [TermId; 3],
+    texts: &FxHashMap<TermId, Text>,
+) -> String {
+    let mut written = Vec::new();
+
+    for (n, operand) in operands.into_iter().take(what.operands()).enumerate() {
+        let format = decimal::operand_format(what, n);
+        let text = match (format, g.as_const(operand)) {
+            (Some(format), Some(bits)) if decimal::is_finite(format, bits) => {
+                decimal::text(format, bits)
+            }
+            _ => texts[&operand].at(Tie::Choice),
+        };
+
+        written.push(text);
+    }
+
+    written.join(", ")
+}
+
 fn expression(g: &Graph, view: View, texts: &FxHashMap<TermId, Text>) -> Text {
     let at = |t: TermId, least: Tie| texts[&t].at(least);
     let alone = |t: TermId, least: Tie| texts[&t].alone(least, g.width(t));
@@ -402,6 +434,35 @@ fn expression(g: &Graph, view: View, texts: &FxHashMap<TermId, Text>) -> Text {
             Node::Load { addr, size } => {
                 let text = format!("rom{}[{}]", 8 * size as u32, at(addr, Tie::Choice));
                 (text, Tie::Atom, true)
+            }
+            Node::Sign {
+                key,
+                data,
+                modifier,
+            } => {
+                let [data, modifier] = [data, modifier].map(|t| at(t, Tie::Choice));
+                (format!("hash_{key}({data}, {modifier})"), Tie::Atom, true)
+            }
+            Node::Float { what, a, b, c } => {
+                let operands = float_operands(g, what, [a, b, c], texts);
+                let name = decimal::name(what);
+                (format!("{name}({operands})"), Tie::Atom, true)
+            }
+            Node::Raised { what, a, b, c } => {
+                let operands = float_operands(g, what, [a, b, c], texts);
+                let name = decimal::name(what);
+                (format!("flags_{name}({operands})"), Tie::Atom, true)
+            }
+            Node::Polynomial { op, a, b, .. } => {
+                let name = op.name();
+                match op.is_product() {
+                    true => {
+                        let [left, right] = [a, b].map(|t| at(t, Tie::Choice));
+                        let text = format!("{name}({left}, {right})");
+                        (text, Tie::Atom, says(a) || says(b))
+                    }
+                    false => (format!("{name}({})", at(a, Tie::Choice)), Tie::Atom, true),
+                }
             }
         },
     };

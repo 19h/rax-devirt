@@ -4,7 +4,8 @@
 //! hard for it if the prices are products of long words, although nothing in
 //! the claim depends on that. [`generalize`] replaces
 //!
-//! - every product and division of long words by a new variable, and
+//! - every product and division of long words, every result of floating-point
+//!   arithmetic, and every substitution of AES by a new variable, and
 //! - every sum that is compared with something by a new variable, if one of its
 //!   terms is a variable that only occurs in sums. That one is then written as
 //!   the new variable less the rest, so nothing is lost.
@@ -13,6 +14,7 @@
 //! original one, because its products have some values, too. The opposite does
 //! not follow.
 
+use crate::polynomial::PolynomialOp;
 use crate::term::{Graph, LeafId, NoRom, Node, TermId};
 use crate::word::{BinOp, TerOp, UnOp};
 use std::collections::BTreeMap;
@@ -60,9 +62,17 @@ pub fn generalize(g: &Graph, wanted: &[TermId]) -> Option<(Graph, Vec<TermId>)> 
     changed.then_some((graph, wanted))
 }
 
-/// A product or division that z3 would have a hard time with.
+/// A product, a division, floating-point arithmetic or a substitution of AES
+/// that z3 would have a hard time with.
 pub(crate) fn is_product(node: Node) -> bool {
     match node {
+        Node::Float { what, .. } => !what.op.is_comparison(),
+        Node::Raised { .. } => true,
+        Node::Polynomial { op, w, .. } => match op {
+            PolynomialOp::CarrylessProduct | PolynomialOp::CarrylessProductHigh => w > SHORT,
+            PolynomialOp::AesSubstitute | PolynomialOp::AesInverseSubstitute => true,
+            PolynomialOp::AesMix | PolynomialOp::AesInverseMix => false,
+        },
         Node::Bin { op, w, .. } => {
             w > SHORT && matches!(op, BinOp::Mul | BinOp::MulHiU | BinOp::MulHiS)
         }

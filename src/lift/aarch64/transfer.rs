@@ -80,7 +80,7 @@ fn chunks(total: usize) -> Vec<(usize, usize)> {
 }
 
 /// Moving elements between registers and memory.
-impl Arm {
+impl Arm<'_> {
     pub(super) fn load_vectors(
         &mut self,
         address: Tmp,
@@ -111,7 +111,7 @@ impl Arm {
 
         for (at, size) in chunks(elements.bytes()) {
             let address = self.plus(address, at as u64);
-            let loaded = self.build.load(address, size as u8);
+            let loaded = self.load(address, size as u8);
 
             // An access never ends in the middle of an element.
             for part in 0..(size / bytes) as u8 {
@@ -172,7 +172,7 @@ impl Arm {
         for (at, size) in chunks(elements.bytes()) {
             let address = self.plus(address, at as u64);
             let value = self.pack(&values[at / bytes..(at + size) / bytes]);
-            self.build.store(address, value);
+            self.store(address, value);
         }
     }
 }
@@ -186,7 +186,7 @@ fn vector_bytes(width: MemWidth) -> Result<u8, LiftError> {
 }
 
 /// Decoding.
-impl Arm {
+impl Arm<'_> {
     /// Translate a load or store of SIMD registers other than a pair. Returns
     /// false if the instruction is something else.
     pub(super) fn vector_transfer(&mut self) -> Result<bool, LiftError> {

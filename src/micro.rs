@@ -20,6 +20,9 @@
 //! ordinary operand, "undefined unless the shift count is zero" is written with
 //! [`TerOp::Ite`] like any other condition.
 
+use crate::environment::KeyName;
+use crate::float::{FloatOp, Format};
+use crate::polynomial::PolynomialOp;
 use crate::word::{BinOp, FlagRule, TerOp, UnOp};
 use serde::Serialize;
 use std::ops::Range;
@@ -101,8 +104,9 @@ impl Family {
 ///
 /// Of x86, general registers are 0 to 15 in encoding order, and XMM register
 /// `n` occupies two lanes, low then high. The registers of AArch64 follow
-/// after those of x86: X0 to X30, the stack pointer, and two lanes for each
-/// SIMD register. A state has only the lanes of its [`Family`].
+/// after those of x86: X0 to X30, the stack pointer, two lanes for each SIMD
+/// register, and the system registers that a program can see. A state has only
+/// the lanes of its [`Family`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Reg(pub u8);
 
@@ -123,7 +127,15 @@ impl Reg {
     pub const TPIDR_EL0: Reg = Reg(147);
     pub const FPCR: Reg = Reg(148);
     pub const FPSR: Reg = Reg(149);
-    pub const COUNT: usize = 150;
+    /// The thread pointer that a program can only read.
+    pub const TPIDRRO_EL0: Reg = Reg(150);
+    /// Bit 24, as MRS shows it, is set while the time that an instruction takes
+    /// must not depend on data.
+    pub const DIT: Reg = Reg(151);
+    /// What an exclusive load has marked: its address, and its size in bytes
+    /// from bit 56 up. 0 if nothing is marked.
+    pub const EXCLUSIVE: Reg = Reg(152);
+    pub const COUNT: usize = 153;
 
     pub const fn gpr(n: u8) -> Reg {
         assert!(n < 16);
@@ -187,6 +199,9 @@ impl std::fmt::Display for Reg {
             147 => f.write_str("tpidr_el0"),
             148 => f.write_str("fpcr"),
             149 => f.write_str("fpsr"),
+            150 => f.write_str("tpidrro_el0"),
+            151 => f.write_str("dit"),
+            152 => f.write_str("exclusive"),
             n => write!(f, "reg{n}"),
         }
     }
@@ -280,6 +295,8 @@ pub enum External {
     CpuidEbx,
     CpuidEcx,
     CpuidEdx,
+    /// The system counter of AArch64, read into this register.
+    Counter(Reg),
 }
 
 impl External {
@@ -290,7 +307,24 @@ impl External {
             External::TscHi | External::CpuidEdx => Reg::RDX,
             External::CpuidEbx => Reg::RBX,
             External::CpuidEcx => Reg::RCX,
+            External::Counter(register) => register,
         }
+    }
+
+    /// Bits of the value.
+    pub const fn width(self) -> u8 {
+        match self {
+            External::Counter(_) => 64,
+            _ => 32,
+        }
+    }
+
+    /// True for a clock, which has another value at every read.
+    pub const fn is_time(self) -> bool {
+        matches!(
+            self,
+            External::TscLo | External::TscHi | External::Counter(_)
+        )
     }
 }
 
@@ -327,6 +361,12 @@ pub enum Fault {
     /// A branch of AArch64 to an address that 4 does not divide. RAX fails one
     /// instruction later.
     PcAlignment,
+    /// An exclusive store of AArch64 to other bytes than the exclusive load
+    /// before it has marked. Whether it stores is up to the processor.
+    ExclusiveMismatch,
+    /// A pointer of AArch64 that is authenticated does not carry the signature
+    /// that belongs to it.
+    BadSignature,
 }
 
 /// One operation. Widths are in bits, memory sizes in bytes.
@@ -423,6 +463,49 @@ pub enum Uop {
         from: u8,
         to: u8,
     },
+    /// `dst` = the hash of two 64-bit words, which signatures are made of. The
+    /// key with this name must be one that the image of the program has. See
+    /// [`crate::signature`].
+    Sign {
+        dst: Tmp,
+        key: KeyName,
+        data: Tmp,
+        modifier: Tmp,
+    },
+    /// `dst` = the word that a floating-point operation computes.
+    ///
+    /// `mode` has the eight bits of a [`Mode`](crate::float::Mode). A term is
+    /// only for the mode of this run, so there is a [`Uop::Pin`] of it before.
+    /// Operands that the operation does not use are 0.
+    Float {
+        dst: Tmp,
+        op: FloatOp,
+        format: Format,
+        mode: Tmp,
+        a: Tmp,
+        b: Tmp,
+        c: Tmp,
+    },
+    /// `dst` = the exceptions that the same operation notes in FPSR, eight bits
+    /// wide.
+    Raised {
+        dst: Tmp,
+        op: FloatOp,
+        format: Format,
+        mode: Tmp,
+        a: Tmp,
+        b: Tmp,
+        c: Tmp,
+    },
+    /// Arithmetic without carries, or a step of AES. An operation on one word
+    /// has it as both operands. See [`crate::polynomial`].
+    Polynomial {
+        op: PolynomialOp,
+        w: u8,
+        dst: Tmp,
+        a: Tmp,
+        b: Tmp,
+    },
     /// Little-endian load of 1, 2, 4 or 8 bytes from a 64-bit linear address.
     Load {
         dst: Tmp,
@@ -442,11 +525,13 @@ pub enum Uop {
     },
     /// The rest of the instruction describes it only for the value that `src`
     /// has in this run. If `src` depends on an input, that is a constraint on
-    /// the run and has to be recorded. CPUID pins the leaf it was asked for.
+    /// the run and has to be recorded. CPUID pins the leaf it was asked for, and
+    /// a floating-point instruction the way of rounding.
     Pin {
         src: Tmp,
+        w: u8,
     },
-    /// A 32-bit word taken from the executor.
+    /// A word taken from the executor, as wide as [`External::width`] says.
     External {
         dst: Tmp,
         what: External,
@@ -525,6 +610,7 @@ impl Micro {
     /// can rely on it.
     pub fn check(&self) -> Result<(), Malformed> {
         let mut width: Vec<u8> = vec![0; self.tmps as usize];
+        let mut pinned: Vec<Tmp> = Vec::new();
         let mut written = false;
         if !(1..=15).contains(&self.len) {
             return Err(Malformed {
@@ -621,12 +707,9 @@ impl Micro {
                     }
                     Some((dst, w))
                 }
-                Uop::Pin { src } => {
-                    match width.get(src as usize) {
-                        None => return Err(bad("temporary out of range")),
-                        Some(0) => return Err(bad("temporary used before it is defined")),
-                        Some(_) => {}
-                    }
+                Uop::Pin { src, w } => {
+                    wants(&width, src, w)?;
+                    pinned.push(src);
                     None
                 }
                 Uop::Un { op, w, dst, a } => {
@@ -697,6 +780,67 @@ impl Micro {
                     wants(&width, a, from)?;
                     Some((dst, to))
                 }
+                Uop::Sign {
+                    dst,
+                    data,
+                    modifier,
+                    ..
+                } => {
+                    wants(&width, data, 64)?;
+                    wants(&width, modifier, 64)?;
+                    Some((dst, 64))
+                }
+                Uop::Float {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                }
+                | Uop::Raised {
+                    dst,
+                    op,
+                    format,
+                    mode,
+                    a,
+                    b,
+                    c,
+                } => {
+                    wants(&width, mode, 8)?;
+
+                    if !pinned.contains(&mode) {
+                        return Err(bad("a floating-point mode that is not pinned"));
+                    }
+
+                    for (t, w) in [a, b, c].into_iter().zip(op.operand_widths(format)) {
+                        if w > 0 {
+                            wants(&width, t, w)?;
+                        } else if t != 0 {
+                            return Err(bad("unused floating-point operand is not 0"));
+                        }
+                    }
+
+                    let is_value = matches!(self.ops[index], Uop::Float { .. });
+                    let w = if is_value { op.result_width(format) } else { 8 };
+
+                    Some((dst, w))
+                }
+                Uop::Polynomial { op, w, dst, a, b } => {
+                    if !op.has_width(w) {
+                        return Err(bad("no such polynomial operation of this width"));
+                    }
+
+                    if op.operands() == 1 && a != b {
+                        return Err(bad("two operands of an operation on one word"));
+                    }
+
+                    wants(&width, a, w)?;
+                    wants(&width, b, w)?;
+
+                    Some((dst, w))
+                }
                 Uop::Load { dst, addr, size } => {
                     memory(size)?;
                     wants(&width, addr, 64)?;
@@ -715,7 +859,7 @@ impl Micro {
                     wants(&width, cond, 1)?;
                     None
                 }
-                Uop::External { dst, .. } => Some((dst, 32)),
+                Uop::External { dst, what } => Some((dst, what.width())),
             };
             written |= op.writes();
             if let Some((dst, w)) = def {

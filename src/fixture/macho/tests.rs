@@ -1,6 +1,8 @@
 //! Mach-O files that are put together here, so that each can have one thing
 //! that is wrong with it.
 
+mod fixups;
+
 use super::*;
 use crate::fixture::processor;
 use crate::mem::PAGE;
@@ -56,7 +58,7 @@ const CODE: Segment = Segment {
     flags: 0,
 };
 
-/// The description of the encoded pointers in part of the file.
+/// Where the file has the table for its encoded pointers.
 fn chained_fixups(start: usize, size: u32) -> Vec<u8> {
     const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034;
 
@@ -203,9 +205,9 @@ fn a_universal_file_has_a_part_for_arm64() {
 
         assert!(is_macho(&all));
         assert!(image.pages() == load_macho(&good).unwrap().pages());
+        assert_eq!(image.environment(), &Environment::apple(Signing::Arm64));
+        assert_eq!(image.environment(), &environment(&all));
 
-        let signed = universal(is_large, &[(X86_64, &other), (ARM64E, &good)]);
-        refused(&signed, "arm64e");
         let unknown = universal(is_large, &[([CPU_TYPE_ARM64, 20], &good)]);
         refused(&unknown, "variant 20");
         let none = universal(is_large, &[(X86_64, &other)]);
@@ -213,6 +215,42 @@ fn a_universal_file_has_a_part_for_arm64() {
         refused(&all[..all.len() - PAGE], "reaches past the file");
         refused(&all[..6], "cut off");
     }
+}
+
+/// The part for arm64 comes first, whatever the order. That for arm64e is for
+/// those who ask for its keys, and for a file without the other.
+#[test]
+fn the_keys_choose_a_part_of_a_universal_file() {
+    const ARM64: [u32; 2] = [CPU_TYPE_ARM64, 0];
+    const ARM64E: [u32; 2] = [CPU_TYPE_ARM64, 0x8000_0000 | CPU_SUBTYPE_ARM64_E];
+    let plain = file(&[CODE.command()]);
+    let mut signed = with_header(plain.clone(), 2, ARM64E[1]);
+    signed[CONTENTS] = 0xe0;
+    let first_byte = |image: Image| image.read(BASE, 1).unwrap()[0];
+
+    for parts in [
+        [(ARM64, &plain[..]), (ARM64E, &signed)],
+        [(ARM64E, &signed), (ARM64, &plain)],
+    ] {
+        let both = universal(false, &parts);
+        let load_for =
+            |signing| load_macho_for(&both, &Environment::apple(signing)).map(first_byte);
+
+        assert_eq!(load_macho(&both).map(first_byte), Ok(0));
+        assert_eq!(load_for(Signing::Arm64), Ok(0));
+        assert_eq!(load_for(Signing::Off), Ok(0));
+        assert_eq!(load_for(Signing::Arm64e), Ok(0xe0));
+    }
+
+    let only = universal(false, &[(ARM64E, &signed)]);
+    let image = load_macho(&only).unwrap();
+    assert_eq!(image.environment(), &Environment::apple(Signing::Arm64e));
+    assert_eq!(first_byte(image), 0xe0);
+
+    let without_keys = Environment::apple(Signing::Off);
+    let image = load_macho_for(&only, &without_keys).unwrap();
+    assert_eq!(image.environment(), &without_keys);
+    assert_eq!(first_byte(image), 0xe0);
 }
 
 #[test]
@@ -227,13 +265,19 @@ fn a_file_of_another_kind_is_refused() {
     refused(&with_header(good.clone(), 3, MH_OBJECT), "linked");
     refused(&with_header(good.clone(), 1, X86_64), "arm64 Mach-O");
 
-    for variant in [0, 1, CPU_SUBTYPE_ARM64_X1] {
-        load_macho(&with_header(good.clone(), 2, variant)).unwrap();
-    }
-    for variant in [CPU_SUBTYPE_ARM64_E, CPU_SUBTYPE_ARM64_E_X1] {
-        refused(&with_header(good.clone(), 2, variant), "arm64e");
-        let with_version = 0x8000_0000 | variant;
-        refused(&with_header(good.clone(), 2, with_version), "arm64e");
+    for (variant, signing) in [
+        (0, Signing::Arm64),
+        (1, Signing::Arm64),
+        (CPU_SUBTYPE_ARM64_X1, Signing::Arm64),
+        (CPU_SUBTYPE_ARM64_E, Signing::Arm64e),
+        (0x8000_0000 | CPU_SUBTYPE_ARM64_E, Signing::Arm64e),
+        (CPU_SUBTYPE_ARM64_E_X1, Signing::Arm64e),
+    ] {
+        let file = with_header(good.clone(), 2, variant);
+        let image = load_macho(&file).unwrap();
+
+        assert_eq!(image.environment(), &Environment::apple(signing));
+        assert_eq!(image.environment(), &environment(&file));
     }
     refused(&with_header(good.clone(), 2, 4), "variant 4");
 
@@ -252,33 +296,21 @@ fn encrypted_contents_are_refused() {
     refused(&with_kind(1), "encrypted");
 }
 
-/// The linker writes the table for each program, and it can be empty.
+/// The first linkers for arm64e had the pointers in this command.
 #[test]
-fn encoded_pointers_are_refused() {
-    // The header of the table, which says that the segments follow it, then
-    // their number and for each the offset of its description.
-    let table = |offsets: [u32; 2]| {
-        let mut words = vec![0, 28, 0, 0, 0, 0, 0, 2];
-        words.extend(offsets);
+fn old_arm64e_files_are_refused() {
+    const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022;
+    const ARM64E: u32 = CPU_SUBTYPE_ARM64_E;
+    let with_sizes = |rebase, bind, variant| {
+        let info = little(&[LC_DYLD_INFO_ONLY, 48, 0, rebase, 0, bind, 0, 0, 0, 0, 0, 0]);
 
-        little(&words)
-    };
-    let size = table([0, 0]).len() as u32;
-    let with_table = |offsets, start: usize, size| {
-        let mut file = file(&[CODE.command(), chained_fixups(start, size)]);
-        let table = table(offsets);
-        file[CONTENTS..][..table.len()].copy_from_slice(&table);
-
-        file
+        with_header(file(&[CODE.command(), info]), 2, variant)
     };
 
-    load_macho(&with_table([0, 0], CONTENTS, size)).unwrap();
-    refused(&with_table([0, 12], CONTENTS, size), "-no_fixup_chains");
-
-    let end = CONTENTS + 2 * PAGE;
-    for (start, size) in [(end, size), (CONTENTS, size - 1), (CONTENTS, 6)] {
-        refused(&with_table([0, 0], start, size), "is cut off");
-    }
+    load_macho(&with_sizes(8, 8, 0)).unwrap();
+    load_macho(&with_sizes(0, 0, ARM64E)).unwrap();
+    refused(&with_sizes(8, 0, ARM64E), "no table of chained");
+    refused(&with_sizes(0, 8, ARM64E), "no table of chained");
 }
 
 #[test]

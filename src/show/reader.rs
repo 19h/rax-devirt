@@ -2,11 +2,16 @@
 //! What is printed has to mean the same as the term.
 
 use super::{equation, line};
+use crate::decimal;
+use crate::environment::{Environment, KeyName, Signing};
+use crate::float::tests::{calculations, operands};
+use crate::float::{Calculation, FloatOp};
 use crate::lift::tests::Rng;
-use crate::term::{Graph, Rom, TermId};
+use crate::polynomial::{self, PolynomialOp};
+use crate::term::{Graph, Keys, Rom, TermId};
 use crate::word::{self, BinOp, TerOp, UnOp, mask};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// Signs with more than one character, the longer ones first.
 const SIGNS: [&str; 12] = [
@@ -46,10 +51,11 @@ fn tokens(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = text;
     while !rest.is_empty() {
-        let word = rest.find(|c: char| !c.is_ascii_alphanumeric());
+        let word = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
         let sign = SIGNS.iter().find(|sign| rest.starts_with(**sign));
         let len = match word.unwrap_or(rest.len()) {
             0 => sign.map_or(1, |sign| sign.len()),
+            _ if rest.starts_with(|c: char| c.is_ascii_digit()) => number_length(rest),
             len => len,
         };
         out.push(&rest[..len]);
@@ -58,11 +64,61 @@ fn tokens(text: &str) -> Vec<&str> {
     out
 }
 
+/// A number may have a point, or an exponent with a sign.
+fn number_length(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let is_hexadecimal = text.starts_with("0x");
+    let mut len = 0;
+
+    while len < bytes.len() {
+        let follows_exponent = !is_hexadecimal && len > 0 && bytes[len - 1] == b'e';
+        let belongs = match bytes[len] {
+            b'.' => true,
+            b'-' => follows_exponent,
+            c => c.is_ascii_alphanumeric(),
+        };
+
+        if !belongs {
+            break;
+        }
+
+        len += 1;
+    }
+
+    len
+}
+
+fn is_decimal(token: &str) -> bool {
+    let is_number = token.starts_with(|c: char| c.is_ascii_digit());
+
+    is_number && !token.starts_with("0x") && token.contains(['.', 'e'])
+}
+
+/// The operation that a name stands for, and whether it means the exceptions.
+fn float_operation(name: &str) -> Option<(Calculation, bool)> {
+    static NAMES: OnceLock<BTreeMap<String, Calculation>> = OnceLock::new();
+    let names = NAMES.get_or_init(|| {
+        let all = calculations().into_iter();
+
+        all.map(|what| (decimal::name(what), what)).collect()
+    });
+    let result = name.strip_prefix("flags_");
+    let what = names.get(result.unwrap_or(name))?;
+
+    Some((*what, result.is_some()))
+}
+
+fn polynomial_operation(name: &str) -> Option<PolynomialOp> {
+    PolynomialOp::ALL.into_iter().find(|op| op.name() == name)
+}
+
 /// Width and value of each name.
 type Names = BTreeMap<String, (u8, u64)>;
 
 enum Tree<'a> {
     Number(u64),
+    /// A floating-point number.
+    Decimal(String),
     Name(String),
     Sized(Box<Tree<'a>>, u8),
     /// From the first bit down to the second.
@@ -71,23 +127,30 @@ enum Tree<'a> {
     Op(&'a str, Vec<Tree<'a>>),
 }
 
-use Tree::{Field, Name, Number, Op, Sized};
+use Tree::{Decimal, Field, Name, Number, Op, Sized};
 
 impl Tree<'_> {
     /// The width that the text itself says.
     fn width(&self, names: &Names) -> Option<u8> {
         let (sign, of) = match self {
-            Number(_) => return None,
+            Number(_) | Decimal(_) => return None,
             Name(name) => return Some(names[name].0),
             Sized(_, w) => return Some(*w),
             Field(_, high, low) => return Some(high - low + 1),
             Op(sign, of) => (*sign, of),
         };
+        match float_operation(sign) {
+            Some((_, true)) => return Some(8),
+            Some((what, false)) => return Some(what.op.result_width(what.format)),
+            None => {}
+        }
         let mut widths = of.iter().map(|t| t.width(names));
         match sign {
             "==" | "!=" | "<" | "<=" | "<s" | "<=s" | "parityeven" => Some(1),
             "{" => widths.sum(),
             "?" => widths.skip(1).flatten().next(),
+            _ if sign.starts_with("hash_") => Some(64),
+            _ if sign.starts_with("aes_") => Some(32),
             // zext64 and rom32
             _ if sign.ends_with(|c: char| c.is_ascii_digit()) => {
                 let digits = sign.trim_start_matches(|c: char| c.is_ascii_lowercase());
@@ -107,11 +170,39 @@ impl Tree<'_> {
         assert!(self.width(names).is_none_or(|own| own == w));
         let (sign, of) = match self {
             Number(value) => return *value,
+            Decimal(text) => panic!("{text} is not an operand of a floating-point operation"),
             Name(name) => return names[name].1,
             Sized(t, w) => return t.value(*w, names),
             Field(t, _, low) => return word::extract(t.alone(names).1, *low, w),
             Op(sign, of) => (*sign, &of[..]),
         };
+        if let Some((what, is_raised)) = float_operation(sign) {
+            let widths = what.op.operand_widths(what.format);
+            let mut words = [0; 3];
+            assert_eq!(of.len(), what.operands());
+
+            for (n, operand) in of.iter().enumerate() {
+                words[n] = match operand {
+                    Decimal(text) => {
+                        let format = decimal::operand_format(what, n).unwrap();
+
+                        decimal::parse(format, text).unwrap()
+                    }
+                    _ => operand.value(widths[n], names),
+                };
+            }
+
+            return match is_raised {
+                true => what.raised(words).into(),
+                false => what.value(words),
+            };
+        }
+        if let Some(op) = polynomial_operation(sign) {
+            let last = &of[op.operands() - 1];
+            assert_eq!(of.len(), op.operands());
+
+            return polynomial::value(op, w, of[0].value(w, names), last.value(w, names));
+        }
         let un = |op| word::un(op, w, of[0].value(w, names));
         let ter = |op, a, b| {
             let [a, b] = [a, b].map(|t: Option<&Tree>| t.map_or(0, |t| t.value(w, names)));
@@ -153,6 +244,12 @@ impl Tree<'_> {
             "!=" => 1 - bin("==", &of[0], &of[1]),
             "<=" => 1 - bin("<", &of[1], &of[0]),
             "<=s" => 1 - bin("<s", &of[1], &of[0]),
+            _ if sign.starts_with("hash_") => {
+                let named = |key: &KeyName| sign == format!("hash_{key}");
+                let key = KeyName::ALL.into_iter().find(named).unwrap();
+                let [data, modifier] = [0, 1].map(|i| of[i].value(64, names));
+                Bytes.keys()[&key].hash(data, modifier)
+            }
             _ if sign.starts_with("rom") => Bytes.load(of[0].value(64, names), w / 8).unwrap(),
             _ if sign.starts_with("zext") => of[0].alone(names).1,
             _ if sign.starts_with("sext") => {
@@ -223,6 +320,11 @@ impl<'a> Reader<'a> {
     }
 
     fn prefix(&mut self) -> Tree<'a> {
+        if self.peek(0) == "-" && is_decimal(self.peek(1)) {
+            let text = [self.next(), self.next()].concat();
+
+            return Decimal(text);
+        }
         if matches!(self.peek(0), "~" | "-") {
             return Op(self.next(), vec![self.prefix()]);
         }
@@ -253,6 +355,15 @@ impl<'a> Reader<'a> {
             }
             (_, "(") => {
                 self.at += 1;
+                let operands = match (float_operation(token), polynomial_operation(token)) {
+                    (Some((what, _)), _) => what.operands(),
+                    (None, Some(op)) => op.operands(),
+                    (None, None) => 1 + token.starts_with("hash_") as usize,
+                };
+                for _ in 1..operands {
+                    of.push(self.any());
+                    self.need(",");
+                }
                 ")"
             }
             (_, "[") if token.starts_with("rom") => {
@@ -263,6 +374,7 @@ impl<'a> Reader<'a> {
                 let name = [token, self.next(), self.next(), self.next()];
                 return Name(name.concat());
             }
+            _ if is_decimal(token) => return Decimal(token.into()),
             _ if token.starts_with(|c: char| c.is_ascii_digit()) => {
                 return Number(match token.strip_prefix("0x") {
                     Some(digits) => u64::from_str_radix(digits, 16).unwrap(),
@@ -316,6 +428,10 @@ impl Rom for Bytes {
     fn covers(&self, _: u64, _: u64) -> bool {
         true
     }
+
+    fn keys(&self) -> Keys {
+        Environment::apple(Signing::Arm64e).keys
+    }
 }
 
 const INPUTS: [(&str, u8); 6] = [
@@ -362,7 +478,7 @@ fn quotient(g: &mut Graph, rng: &mut Rng, x: TermId) -> TermId {
 }
 
 /// One more operation, mostly on what was made last.
-fn grow(g: &mut Graph, rng: &mut Rng, all: &mut Vec<TermId>) {
+fn grow(g: &mut Graph, rng: &mut Rng, all: &mut Vec<TermId>, float: &[Calculation]) {
     let pick = |rng: &mut Rng| {
         let among = all.len().min([6, all.len()][rng.below(2) as usize]);
         all[all.len() - 1 - rng.below(among as u64) as usize]
@@ -379,6 +495,39 @@ fn grow(g: &mut Graph, rng: &mut Rng, all: &mut Vec<TermId>) {
             fit(g, rng, t, w)
         }
     };
+    if rng.below(12) == 0 {
+        let what = float[rng.below(float.len() as u64) as usize];
+        let words = operands(what, &mut || rng.next());
+        let widths = what.op.operand_widths(what.format);
+        let terms: Vec<TermId> = (0..what.operands())
+            .map(|n| match rng.below(3) {
+                0 => g.constant(widths[n], words[n]),
+                _ => {
+                    let t = pick(rng);
+                    fit(g, rng, t, widths[n])
+                }
+            })
+            .collect();
+        all.push(match rng.below(3) {
+            0 => g.raised(what, &terms),
+            _ => g.float(what, &terms),
+        });
+
+        return;
+    }
+    if rng.below(12) == 0 {
+        let op = PolynomialOp::ALL[rng.below(6) as usize];
+        let (a, b) = match op.is_product() {
+            true => (a, other(g, rng, w)),
+            false => {
+                let column = fit(g, rng, a, 32);
+                (column, column)
+            }
+        };
+        all.push(g.polynomial(op, a, b));
+
+        return;
+    }
     let b = other(g, rng, w);
     let (a, b) = if rng.below(2) == 0 { (a, b) } else { (b, a) };
     all.push(match rng.below(16) {
@@ -407,6 +556,12 @@ fn grow(g: &mut Graph, rng: &mut Rng, all: &mut Vec<TermId>) {
             let low = other(g, rng, more);
             g.concat(a, low)
         }
+        15 if rng.below(3) == 0 => {
+            let data = fit(g, rng, a, 64);
+            let modifier = other(g, rng, 64);
+            let key = KeyName::ALL[rng.below(5) as usize];
+            g.sign(key, data, modifier)
+        }
         15 => {
             let addr = fit(g, rng, a, 64);
             g.load(addr, 1 << rng.below(4))
@@ -421,12 +576,13 @@ fn grow(g: &mut Graph, rng: &mut Rng, all: &mut Vec<TermId>) {
 #[test]
 fn what_is_printed_means_the_same() {
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let float = calculations();
     for seed in 0..20_000 {
         let rng = &mut Rng(seed);
         let mut g = Graph::new(Arc::new(Bytes));
         let mut all = INPUTS.map(|(name, w)| g.input(name, w)).to_vec();
         for _ in 0..4 + rng.below(10) {
-            grow(&mut g, rng, &mut all);
+            grow(&mut g, rng, &mut all, &float);
         }
         let t = all[all.len() - 1];
         let (mut inputs, mut want) = (Vec::new(), Vec::new());
@@ -443,8 +599,18 @@ fn what_is_printed_means_the_same() {
         let same: Vec<u64> = want.iter().map(|v| (*v == want[0]) as u64).collect();
         assert_eq!(read(&text, 1, &inputs), same, "{seed}: {text}");
     }
-    let others = "? { ( ' ~ zext64 sext64 rom8 rom16 rom32 rom64 clz ctz parityeven where";
-    for token in LEVELS.concat().into_iter().chain(others.split(' ')) {
+    let others = "? { ( ' ~ zext64 sext64 rom8 rom16 rom32 rom64 clz ctz parityeven where \
+                  hash_ia hash_ib hash_da hash_db hash_ga";
+    let polynomials = PolynomialOp::ALL.map(PolynomialOp::name);
+    let others = others.split(' ').chain(polynomials);
+    for token in LEVELS.concat().into_iter().chain(others) {
         assert!(seen.contains(token), "{token} was never printed");
     }
+    let printed = float.iter().filter(|&&what| {
+        let name = decimal::name(what);
+
+        seen.contains(&name) && seen.contains(&format!("flags_{name}"))
+    });
+    let printed: BTreeSet<FloatOp> = printed.map(|what| what.op).collect();
+    assert_eq!(printed.len(), FloatOp::ALL.len(), "{printed:?}");
 }

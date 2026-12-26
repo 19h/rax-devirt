@@ -3,7 +3,10 @@
 
 use super::encoding::{Plan, compress};
 use super::{Expression, Program, Route, Word};
+use crate::decimal;
 use crate::fixture::hex;
+use crate::float::Calculation;
+use crate::term::Keys;
 use serde_json::{Value, json};
 
 impl Program {
@@ -20,7 +23,7 @@ impl Program {
             let mut routes = Vec::new();
 
             for (path, route) in block.routes.iter().enumerate() {
-                routes.push(transfer(route));
+                routes.push(transfer(route, &self.tables.keys));
 
                 for (name, value) in &route.assumed {
                     assumptions.push(json!([index, path, name, value.to_string()]));
@@ -55,10 +58,22 @@ impl Program {
         });
         let runtime = include_str!("runtime.js");
         let trace = include_str!("trace.js");
+        let signature = match self.keys().is_empty() {
+            true => "",
+            false => include_str!("signature.js"),
+        };
+        let float = match self.uses_floats() {
+            true => include_str!("float.js"),
+            false => "",
+        };
+        let polynomial = match self.uses_polynomials() {
+            true => include_str!("polynomial.js"),
+            false => "",
+        };
 
         format!(
             r#"{runtime}
-{trace}
+{trace}{signature}{float}{polynomial}
 const schema = {schema};
 
 // Packed data
@@ -76,19 +91,29 @@ fn words(schema: &[Word]) -> Vec<Value> {
     schema
         .iter()
         .map(|word| {
-            json!({
+            let mut entry = json!({
                 "name": word.name,
                 "bits": word.width,
                 "min": word.min.to_string(),
                 "max": word.max.to_string(),
-            })
+            });
+
+            if let Some(format) = word.format {
+                entry["format"] = json!(decimal::format_name(format));
+            }
+
+            entry
         })
         .collect()
 }
 
-fn transfer(route: &Route) -> Value {
+fn transfer(route: &Route, keys: &Keys) -> Value {
     let plan = Plan::build(route);
-    let templates: Vec<_> = plan.templates.into_iter().map(operation).collect();
+    let templates: Vec<_> = plan
+        .templates
+        .into_iter()
+        .map(|template| operation(template, keys))
+        .collect();
     let guards: Vec<_> = route
         .guards
         .iter()
@@ -107,7 +132,7 @@ fn transfer(route: &Route) -> Value {
     })
 }
 
-fn operation(expression: Expression) -> Value {
+fn operation(expression: Expression, keys: &Keys) -> Value {
     match expression {
         Expression::Input(_) => json!(["Input"]),
         Expression::Constant(_) => json!(["Constant"]),
@@ -119,5 +144,23 @@ fn operation(expression: Expression) -> Value {
         Expression::ExtendSign { from, to, .. } => json!(["ExtendSign", to, from]),
         Expression::Divide { divisor, .. } => json!(["Divide", divisor.to_string()]),
         Expression::Lookup { bytes, .. } => json!(["Lookup", bytes]),
+        Expression::Sign { key, .. } => {
+            let halves = keys[&key];
+            let [high, low] = [halves.high, halves.low].map(|half| half.to_string());
+
+            json!(["Sign", high, low, key.name()])
+        }
+        Expression::Float { what, .. } => float("Float", what),
+        Expression::Raised { what, .. } => float("Raised", what),
+        Expression::Polynomial { op, width, .. } => {
+            json!(["Polynomial", width, format!("{op:?}")])
+        }
     }
+}
+
+fn float(kind: &str, what: Calculation) -> Value {
+    let op = format!("{:?}", what.op);
+    let format = format!("{:?}", what.format);
+
+    json!([kind, what.mode.0, op, format])
 }

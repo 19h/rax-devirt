@@ -13,11 +13,16 @@
 
 use super::*;
 use crate::cpu::Cpu;
+use crate::decimal::operand_format;
+use crate::environment::{Key, KeyName, Signing};
 use crate::exec::{ExecError, Executor, Session};
+use crate::float::tests::number;
+use crate::float::{Calculation, Format, Mode};
 use crate::lift::tests::{Rng, Seen, break_it, compare_terms, for_every, report};
 use crate::machine::{Machine, Stop};
 use crate::mem::{Image, PAGE, Prot};
 use crate::micro::Family;
+use rax::arm::aarch64::pauth::{PauthAddressLayout, PauthAlgorithm, PauthKey, PauthProfile};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -31,7 +36,7 @@ const DATA_LEN: u64 = 0x1_0000;
 const TOPS: u32 = 1 << 11;
 
 /// The bits that the control registers can have.
-const FPCR_BITS: u64 = 0x07c8_0007;
+const FPCR_BITS: u64 = 0x07c8_0000;
 const FPSR_BITS: u64 = 0xf800_009f;
 
 const FAMILIES: &str = include_str!("families.txt");
@@ -99,9 +104,31 @@ impl Rng {
         out
     }
 
+    /// Eight bytes of numbers in one of the formats, or of integers.
+    fn numbers(&mut self, formats: &[Format]) -> u64 {
+        if formats.is_empty() || self.below(16) == 0 {
+            return self.elements();
+        }
+
+        let mut format = formats[self.below(formats.len() as u64) as usize];
+        let mut out = 0;
+
+        // Some instructions take the halves of a word for `bfloat16` numbers.
+        if format == Format::Single && self.below(4) == 0 {
+            format = Format::Brain;
+        }
+
+        for lsb in (0..64).step_by(format.width().into()) {
+            out |= number(format, &mut || self.next()) << lsb;
+        }
+
+        out
+    }
+
     /// A state in which to execute `micro`.
-    fn aarch64_state(&mut self, micro: &Micro) -> Cpu {
+    fn aarch64_state(&mut self, micro: &Micro, environment: &Environment) -> Cpu {
         let word = word_of(micro);
+        let formats = number_formats(micro);
         let mut cpu = Cpu::new(Family::Aarch64);
         cpu.pc = micro.pc;
 
@@ -115,8 +142,19 @@ impl Rng {
         }
 
         for n in 0..32 {
-            cpu.set(Reg::v(n, 0), self.elements());
-            cpu.set(Reg::v(n, 1), self.elements());
+            cpu.set(Reg::v(n, 0), self.numbers(&formats));
+            cpu.set(Reg::v(n, 1), self.numbers(&formats));
+        }
+
+        // Equal numbers, or some that only differ in their signs.
+        if !formats.is_empty() && self.below(4) == 0 {
+            let [first, second] = [5, 16].map(|lsb| (word >> lsb & 31) as u8);
+            let signs = 0x8000_8000_8000_8000 * self.below(2);
+
+            for half in 0..2 {
+                let numbers = cpu.reg(Reg::v(first, half));
+                cpu.set(Reg::v(second, half), numbers ^ signs);
+            }
         }
 
         let is_transfer = word >> 25 & 0b101 == 0b100;
@@ -135,12 +173,165 @@ impl Rng {
         let stack = self.address() & !15 | misalignment;
         cpu.set(Reg::SP, stack);
         cpu.set(Reg::TPIDR_EL0, self.word());
+        cpu.set(Reg::TPIDRRO_EL0, self.word());
         cpu.set(Reg::FPCR, self.next() & FPCR_BITS);
         cpu.set(Reg::FPSR, self.next() & FPSR_BITS);
+        cpu.set(Reg::DIT, self.next() & 1 << 24);
         cpu.set_nzcv(self.next());
+
+        let address = if base < 31 {
+            cpu.reg(Reg::x(base))
+        } else {
+            stack
+        };
+        cpu.set(Reg::EXCLUSIVE, self.mark(word, address));
+
+        // The upper byte of an address is ignored in one of the environments.
+        if base < 31 && self.below(8) == 0 {
+            let tagged = address | self.next() << 56;
+            cpu.set(Reg::x(base), tagged);
+        }
+
+        if let Some(expected) = Signature::expected_by(word)
+            && let Some(key) = environment.key(expected.key)
+            && self.below(8) != 0
+        {
+            let modifier = expected.modifier.map_or(0, |reg| cpu.reg(reg));
+            let signed = expected.sign(cpu.reg(expected.pointer), modifier, key);
+            let wrong_bit = match self.below(8) {
+                0 => 1 << self.below(64),
+                _ => 0,
+            };
+            cpu.set(expected.pointer, signed ^ wrong_bit);
+        }
 
         cpu
     }
+
+    /// What an exclusive load before the store `word` has left behind.
+    fn mark(&mut self, word: u32, address: u64) -> u64 {
+        let is_pair = word >> 21 & 1;
+        let bytes = 1 << ((word >> 30) + is_pair);
+
+        match self.below(8) {
+            0 | 1 => 0,
+            2 => self.next(),
+            _ => bytes << 56 | address,
+        }
+    }
+}
+
+/// The signature that an instruction wants to find. A random pointer has
+/// hardly ever the right one.
+struct Signature {
+    key: KeyName,
+    pointer: Reg,
+    /// `None` for 0.
+    modifier: Option<Reg>,
+}
+
+impl Signature {
+    fn expected_by(word: u32) -> Option<Signature> {
+        const KEYS: [KeyName; 4] = [KeyName::Ia, KeyName::Ib, KeyName::Da, KeyName::Db];
+
+        let register = |lo: u32| match word >> lo & 31 {
+            31 => Reg::SP,
+            n => Reg::x(n as u8),
+        };
+        let instruction_key = |bit: u32| KEYS[(word >> bit & 1) as usize];
+        let is_register_form = word & 0xffff_0000 == 0xdac1_0000;
+        let is_branch = word & 0xfedf_f800 == 0xd61f_0800;
+        let is_load = word & 0xff20_0400 == 0xf820_0400;
+        let is_hint = word & 0xffff_f01f == 0xd503_201f;
+
+        let (key, pointer, modifier) = if word & 0xffff_fbff == 0xd65f_0bff {
+            (instruction_key(10), Reg::x(30), Some(Reg::SP))
+        } else if is_register_form && word >> 12 & 0b1101 == 1 {
+            let is_zero_form = word >> 13 & 1 == 1;
+            let modifier = (!is_zero_form).then(|| register(5));
+
+            (KEYS[(word >> 10 & 3) as usize], register(0), modifier)
+        } else if is_branch {
+            let is_zero_form = word >> 24 & 1 == 0;
+            let modifier = (!is_zero_form).then(|| register(0));
+
+            (instruction_key(10), register(5), modifier)
+        } else if is_load {
+            (KEYS[(2 + (word >> 23 & 1)) as usize], register(5), None)
+        } else if is_hint {
+            match word >> 5 & 0x7f {
+                12 | 14 => (instruction_key(6), Reg::x(17), Some(Reg::x(16))),
+                28 | 30 => (instruction_key(6), Reg::x(30), None),
+                29 | 31 => (instruction_key(6), Reg::x(30), Some(Reg::SP)),
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
+
+        Some(Signature {
+            key,
+            pointer,
+            modifier,
+        })
+    }
+
+    /// As RAX does it.
+    fn sign(&self, pointer: u64, modifier: u64, key: Key) -> u64 {
+        let has_tag = self.key.is_for_data() && pointer >> 55 & 1 == 0;
+        let layout = PauthAddressLayout::new(48, has_tag).unwrap();
+        let key = PauthKey {
+            hi: key.high,
+            lo: key.low,
+        };
+
+        layout.sign(
+            PauthAlgorithm::Qarma5,
+            PauthProfile::FpacCombine,
+            pointer,
+            modifier,
+            key,
+        )
+    }
+}
+
+/// Each rule of an environment is on in one of these and off in the other.
+fn environments() -> [Environment; 2] {
+    [Environment::default(), Environment::apple(Signing::Arm64e)]
+}
+
+/// The upper bits of a word, and what the word is translated for.
+type Unit<'a> = (u32, &'a Environment);
+
+fn units(environments: &[Environment]) -> Vec<Unit<'_>> {
+    environments
+        .iter()
+        .flat_map(|environment| (0..TOPS).map(move |top| (top, environment)))
+        .collect()
+}
+
+/// The formats of the numbers that an instruction calculates with.
+fn number_formats(micro: &Micro) -> Vec<Format> {
+    let mut all = Vec::new();
+
+    for micro_op in &micro.ops {
+        let Uop::Float { op, format, .. } = *micro_op else {
+            continue;
+        };
+        let what = Calculation {
+            op,
+            format,
+            mode: Mode::default(),
+        };
+
+        for format in (0..3).filter_map(|n| operand_format(what, n)) {
+            if !all.contains(&format) {
+                all.push(format);
+            }
+        }
+    }
+
+    all
 }
 
 fn word_of(micro: &Micro) -> u32 {
@@ -193,14 +384,15 @@ fn aim(word: u32, at: u64, rng: &mut Rng) -> u32 {
 type Refused = BTreeMap<String, (u32, usize)>;
 
 /// All translations of one unit, each at its own address.
-fn translations(top: u32, rng: &mut Rng, refused: &mut Refused) -> Vec<Micro> {
+fn translations(unit: Unit, rng: &mut Rng, refused: &mut Refused) -> Vec<Micro> {
+    let (top, environment) = unit;
     let mut out: Vec<Micro> = Vec::new();
 
     for word in words(top, rng) {
         let at = CODE + 4 * out.len() as u64;
         let word = aim(word, at, rng);
 
-        match translate(at, &word.to_le_bytes()) {
+        match translate(environment, at, &word.to_le_bytes()) {
             Ok(micro) => out.push(micro),
             Err(error) => refused.entry(error.to_string()).or_insert((word, 0)).1 += 1,
         }
@@ -215,8 +407,9 @@ struct Pair {
 }
 
 /// Both sides with neighbouring instructions and the same data in memory.
-fn pair(all: &[Micro], rng: &mut Rng) -> Pair {
+fn pair(all: &[Micro], environment: &Environment, rng: &mut Rng) -> Pair {
     let mut image = Image::for_isa(Isa::Aarch64);
+    image.set_environment(environment.clone());
     let first = all.first().map_or(CODE, |micro| micro.pc);
     image.map_zero(first, 4 * all.len() as u64 + 0x1000, Prot::CODE);
     image.map_zero(DATA, DATA_LEN, Prot::DATA);
@@ -335,10 +528,6 @@ fn seeded(top: u32) -> Rng {
     Rng(u64::from(top) * 257 + 1)
 }
 
-fn all_tops() -> Vec<u32> {
-    (0..TOPS).collect()
-}
-
 /// Bits that name the operation. Failures of the same one are shown once.
 fn describe(word: u32) -> String {
     format!("{:#05x}/{:#04x}", word >> 21, word >> 10 & 63)
@@ -347,21 +536,22 @@ fn describe(word: u32) -> String {
 #[test]
 fn every_translation_agrees_with_rax() {
     let states = 3;
-    let results = for_every(&all_tops(), |top| {
+    let environments = environments();
+    let results = for_every(&units(&environments), |(top, environment)| {
         let mut rng = seeded(top);
         let mut tally = Tally::default();
         let mut failures = BTreeMap::new();
-        let all = translations(top, &mut rng, &mut tally.refused);
+        let all = translations((top, environment), &mut rng, &mut tally.refused);
         let Pair {
             mut exec,
             mut machine,
-        } = pair(&all, &mut rng);
+        } = pair(&all, environment, &mut rng);
         let mut session = exec.start();
         tally.words = all.len();
 
         for micro in &all {
             for _ in 0..states {
-                let state = rng.aarch64_state(micro);
+                let state = rng.aarch64_state(micro, environment);
                 tally.executions += 1;
 
                 match compare(micro, &mut session, &mut machine, &state) {
@@ -413,16 +603,16 @@ fn every_translation_agrees_with_rax() {
     }
 
     report(failures);
-    assert!(total.words > 500_000, "{} words translate", total.words);
+    assert!(total.words > 1_000_000, "{} words translate", total.words);
     assert!(total.completed * 2 > total.executions);
 }
 
 /// The instructions of `families.txt`, each with its place in the code.
-fn families() -> Vec<(&'static str, Result<Micro, LiftError>)> {
+fn families(environment: &Environment) -> Vec<(&'static str, Result<Micro, LiftError>)> {
     let translated = FAMILIES.lines().enumerate().map(|(i, line)| {
         let (word, text) = line.split_once(' ').expect("a word and its text");
         let word = u32::from_str_radix(word, 16).expect("hexadecimal");
-        let micro = translate(CODE + 4 * i as u64, &word.to_le_bytes());
+        let micro = translate(environment, CODE + 4 * i as u64, &word.to_le_bytes());
 
         (text, micro)
     });
@@ -432,11 +622,20 @@ fn families() -> Vec<(&'static str, Result<Micro, LiftError>)> {
 
 #[test]
 fn the_listed_families_translate_and_agree() {
+    let environments = environments();
+    let failures = for_every(&[0, 1], |n: usize| failing_families(&environments[n]));
+
+    report(failures);
+}
+
+/// The instructions of the list that do not translate or not agree, each with
+/// the reason.
+fn failing_families(environment: &Environment) -> BTreeMap<String, String> {
     let mut rng = Rng(3);
     let mut failures = BTreeMap::new();
     let mut all = Vec::new();
 
-    for (text, micro) in families() {
+    for (text, micro) in families(environment) {
         match micro {
             Ok(micro) => all.push((text, micro)),
             Err(error) => {
@@ -449,14 +648,14 @@ fn the_listed_families_translate_and_agree() {
     let Pair {
         mut exec,
         mut machine,
-    } = pair(&code, &mut rng);
+    } = pair(&code, environment, &mut rng);
     let mut session = exec.start();
 
     for (text, micro) in &all {
         let mut completed = 0;
 
         for _ in 0..500 {
-            let state = rng.aarch64_state(micro);
+            let state = rng.aarch64_state(micro, environment);
 
             match compare(micro, &mut session, &mut machine, &state) {
                 Ok(done) => completed += usize::from(done),
@@ -473,25 +672,60 @@ fn the_listed_families_translate_and_agree() {
         }
     }
 
-    report(vec![failures]);
+    failures
+}
+
+/// FJCVTZS says with Z whether a number is an integer. A tiny number is none,
+/// also if it counts as zero, and random states hardly ever have one.
+#[test]
+fn a_tiny_number_is_no_integer_for_javascript() {
+    const FJCVTZS_W0_D1: u32 = 0x1e7e_0020;
+    let environment = Environment::default();
+    let micro = translate(&environment, CODE, &FJCVTZS_W0_D1.to_le_bytes()).unwrap();
+    let Pair {
+        mut exec,
+        mut machine,
+    } = pair(std::slice::from_ref(&micro), &environment, &mut Rng(1));
+    let mut session = exec.start();
+
+    for (number, is_integer) in [(0, 1), (1, 0), (1 << 63, 0), (1 << 63 | 1, 0)] {
+        for mode in [0, Mode::FLUSH] {
+            let mut state = Cpu::new(Family::Aarch64);
+            state.pc = CODE;
+            state.set(Reg::v(1, 0), number);
+            state.set(Reg::FPCR, u64::from(mode) << Mode::LOWEST_BIT);
+
+            let completed = compare(&micro, &mut session, &mut machine, &state);
+            assert_eq!(completed, Ok(true), "{number:#x} in mode {mode}");
+            assert_eq!(machine.cpu.flag(Flag::Z), is_integer, "{number:#x}");
+        }
+    }
 }
 
 #[test]
 fn terms_predict_other_states() {
-    let results = for_every(&all_tops(), |top| {
+    let environments = environments();
+    let results = for_every(&units(&environments), |(top, environment)| {
         let mut rng = seeded(top);
-        let all = translations(top, &mut rng, &mut Refused::new());
+        let all = translations((top, environment), &mut rng, &mut Refused::new());
         let Pair {
             mut exec,
             mut machine,
-        } = pair(&all, &mut rng);
+        } = pair(&all, environment, &mut rng);
         let mut session = exec.start();
         let mut failures = BTreeMap::new();
         let mut seen = Seen::default();
 
         for micro in all.iter().step_by(11) {
-            let states = [rng.aarch64_state(micro), rng.aarch64_state(micro)];
-            let states = [&states[0], &states[1]];
+            let first = rng.aarch64_state(micro, environment);
+            let mut second = rng.aarch64_state(micro, environment);
+
+            // A term of floating point is about one way of rounding.
+            if rng.below(8) != 0 {
+                second.set(Reg::FPCR, first.reg(Reg::FPCR));
+            }
+
+            let states = [&first, &second];
             let result = compare_terms(micro, &mut session, &mut machine, states, &mut seen);
 
             if let Err(why) = result {
@@ -520,15 +754,25 @@ fn terms_predict_other_states() {
         total.audited, total.transferred, total.elsewhere
     );
     report(failures);
-    assert!(total.transferred > 80_000);
+    assert!(total.transferred > 160_000);
+}
+
+/// True if the upper byte of an address, which is ignored, becomes copies of
+/// the bit below. No program has an address with that bit, so this is the same
+/// as zeros.
+fn copies_bit_55(micro: &Micro) -> bool {
+    let is_copy = |op: &Uop| matches!(op, Uop::Sext { from: 56, .. });
+
+    micro.ops.iter().any(is_copy)
 }
 
 /// The comparison is only worth something if it fails for a wrong translation.
 #[test]
 fn planted_mistakes_are_found() {
-    let results = for_every(&all_tops(), |top| {
+    let environments = environments();
+    let results = for_every(&units(&environments), |(top, environment)| {
         let mut rng = seeded(top);
-        let all = translations(top, &mut rng, &mut Refused::new());
+        let all = translations((top, environment), &mut rng, &mut Refused::new());
         let mut survivors = Vec::new();
         let mut planted = 0;
 
@@ -536,15 +780,20 @@ fn planted_mistakes_are_found() {
             let Some((broken, what)) = break_it(micro, &mut rng) else {
                 continue;
             };
+
+            if copies_bit_55(&broken) && !copies_bit_55(micro) {
+                continue;
+            }
+
             // Memory is no longer the same on both sides after a mistake.
             let Pair {
                 mut exec,
                 mut machine,
-            } = pair(std::slice::from_ref(micro), &mut rng);
+            } = pair(std::slice::from_ref(micro), environment, &mut rng);
             let mut session = exec.start();
             let mut completed = 0;
             let found = (0..200).any(|_| {
-                let state = rng.aarch64_state(micro);
+                let state = rng.aarch64_state(micro, environment);
 
                 match compare(&broken, &mut session, &mut machine, &state) {
                     Err(_) => return true,
@@ -574,6 +823,6 @@ fn planted_mistakes_are_found() {
     }
 
     // As for x86, those that remain change nothing or need a rare coincidence.
-    assert!(planted > 1_000);
+    assert!(planted > 2_000);
     assert!(survivors.len() * 100 < planted * 5);
 }

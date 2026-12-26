@@ -13,10 +13,11 @@ use crate::exec::{Access, ExecError, Executor, Session};
 use crate::fixture::Fixture;
 use crate::lift::{self, LiftError};
 use crate::machine::{Machine, Stage, Stop};
-use crate::mem::{Image, Memory, PAGE};
+use crate::mem::{Denied, Image, Memory, PAGE};
 use crate::micro::{Fault, Flow, LONGEST_INSTRUCTION, Micro, Uop};
 use crate::term::TermId;
 use rustc_hash::FxHashMap;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +38,17 @@ pub enum What {
     SymbolicCode,
     #[error(transparent)]
     Exec(#[from] ExecError),
+    /// The program calls, reads or writes something of a library that the
+    /// image does not have.
+    #[error("the program needs {name}, which its file imports, at {addr:#x}")]
+    Import { name: String, addr: u64 },
+    /// The program had memory there that its snapshot does not have.
+    #[error(
+        "the snapshot leaves out the memory at {0:#x}, which the program needs. \
+         Capture it again with --include {page:#x}:{PAGE:#x}",
+        page = .0 / PAGE as u64 * PAGE as u64
+    )]
+    Absent(u64),
     #[error("the translation stops where RAX does not: {0}")]
     Stop(#[from] Stop),
     #[error("RAX and the translation differ in {}", list(.0))]
@@ -59,6 +71,7 @@ impl What {
         match self {
             What::Exec(ExecError::Memory(_)) | What::Lift(LiftError::Malformed(_)) => false,
             What::Exec(_) | What::Lift(_) | What::SymbolicCode => true,
+            What::Import { .. } | What::Absent(_) => true,
             // RAX executes these, and only what comes after goes wrong.
             What::Stop(Stop::Fault(fault)) => matches!(
                 fault,
@@ -126,7 +139,11 @@ impl Code {
             None => {
                 let mut bytes = [0; LONGEST_INSTRUCTION];
                 let n = mem.fetch(pc, &mut bytes);
-                let micro = lift::translate_in(mem.image().isa(), pc, &bytes[..n])?;
+                let image = mem.image();
+                if let Some(what) = missing_at(image, pc) {
+                    return Err(what);
+                }
+                let micro = lift::translate_for(image.isa(), image.environment(), pc, &bytes[..n])?;
                 if mem.has_term(pc, micro.len as u64) {
                     return Err(What::SymbolicCode);
                 }
@@ -308,9 +325,8 @@ impl Lockstep {
             what,
         };
         let step = self.machine.step;
-        let image = self.machine.mem.image().clone();
         let mut theirs = [0; PAGE];
-        for (addr, _, _) in image.pages() {
+        for addr in self.compared_pages() {
             self.exec
                 .read(addr, &mut theirs)
                 .map_err(|e| fail(step, e.into()))?;
@@ -327,6 +343,22 @@ impl Lockstep {
             }
         }
         Ok(())
+    }
+
+    /// The pages that the image holds, those that the machine has stored to, and
+    /// the distant ones that RAX could have written to. Both sides read any
+    /// other distant page from the same place.
+    fn compared_pages(&self) -> BTreeSet<u64> {
+        let mut pages = self.machine.mem.changeable_pages();
+
+        for range in self.machine.mem.image().distant_ranges() {
+            if range.prot().write {
+                let addresses = range.pages().map(|number| number * PAGE as u64);
+                pages.extend(addresses.filter(|&address| self.exec.has_page(address)));
+            }
+        }
+
+        pages
     }
 
     pub fn executor(&self) -> &Executor {
@@ -388,6 +420,42 @@ fn merge(machine: &mut Machine, code: &mut Code) {
     }
 }
 
+/// What the program would have at an address, if the image knows that it lacks
+/// something there.
+fn missing_at(image: &Image, addr: u64) -> Option<What> {
+    if let Some(name) = image.import(addr) {
+        let name = name.into();
+
+        return Some(What::Import { name, addr });
+    }
+
+    image.is_absent(addr).then_some(What::Absent(addr))
+}
+
+/// What an instruction that RAX could not execute wanted from a library, or
+/// from memory that a snapshot leaves out.
+///
+/// To find out, the machine executes it as well, which can add conditions
+/// about the address. If the image lacks nothing, the machine stays as it is.
+#[cold]
+fn missing(machine: &mut Machine, micro: &Micro) -> Option<What> {
+    let image = machine.mem.image().clone();
+
+    if !image.has_imports() && !image.has_absent() {
+        return None;
+    }
+
+    let before = machine.cpu.clone();
+    let stop = machine.execute(micro, &before).err()?;
+
+    let Stop::Memory(Denied::Unmapped { addr, size }) = stop else {
+        return None;
+    };
+    let last = addr.wrapping_add(u64::from(size) - 1);
+
+    missing_at(&image, addr).or_else(|| missing_at(&image, last))
+}
+
 #[inline(always)]
 fn one<'a>(
     session: &mut Session,
@@ -395,7 +463,9 @@ fn one<'a>(
     code: &'a mut Code,
 ) -> Result<&'a Micro, What> {
     let micro = code.get(&mut machine.mem, machine.cpu.pc)?;
-    session.step()?;
+    if let Err(error) = session.step() {
+        return Err(missing(machine, micro).unwrap_or(error.into()));
+    }
     let after = session.state();
     machine.execute(micro, &after)?;
     if machine.cpu != after {
@@ -602,6 +672,50 @@ mod tests {
         assert!(matches!(failure.what, What::Lift(_)), "{failure}");
         assert_eq!((failure.step, failure.pc), (1, CODE + 1));
         assert_eq!(failure.code[..3], [0x0f, 0xb0, 0x0e]);
+    }
+
+    /// Memory that the program had and its snapshot has not is something else
+    /// than an address where nothing was: for a load, for one that begins in the
+    /// page before, and for a jump.
+    #[test]
+    fn memory_that_a_snapshot_leaves_out_is_named() {
+        const LEFT_OUT: u64 = 0x50_1000;
+        const NOTHING: u64 = 0x60_0000;
+        let load: &[u8] = &[0x48, 0x8b, 0x06];
+        let jump: &[u8] = &[0xff, 0xe6];
+
+        let run_with = |code: &[u8], address: u64| {
+            let mut image = Image::new();
+            image.map_zero(CODE, 0x1000, Prot::CODE);
+            image.map_zero(LEFT_OUT - 0x1000, 0x2000, Prot::CODE);
+            image.write(CODE, code).unwrap();
+            image.leave_out(LEFT_OUT);
+
+            let mut cpu = Cpu {
+                pc: CODE,
+                ..Cpu::default()
+            };
+            cpu.set(Reg::RSI, address);
+            let mut lockstep = Lockstep::new(Arc::new(image), cpu).unwrap();
+
+            lockstep.run(0, 2).unwrap_err()
+        };
+
+        for (code, address) in [(load, LEFT_OUT + 8), (load, LEFT_OUT - 4), (jump, LEFT_OUT)] {
+            let failure = run_with(code, address);
+            let is_in_page =
+                |found: u64| (LEFT_OUT..LEFT_OUT + 0x1000).contains(&found) && found >= address;
+            assert!(
+                matches!(failure.what, What::Absent(found) if is_in_page(found)),
+                "{address:#x}: {failure}"
+            );
+            assert!(failure.to_string().contains("--include 0x501000:0x1000"));
+        }
+
+        for code in [load, jump] {
+            let failure = run_with(code, NOTHING);
+            assert!(!matches!(failure.what, What::Absent(_)), "{failure}");
+        }
     }
 
     /// Most mistakes planted in the translation of a protected program do not
