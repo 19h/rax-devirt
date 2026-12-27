@@ -86,7 +86,7 @@ fn inspect_previews_overrides_in_argument_order() {
         "-s",
         "credit=5",
         "-s",
-        "order=@../fulfillment/orders/mixed.bin",
+        "order=@fixtures/orders/mixed.bin",
         "-s",
         "credit=0x400",
         "-s",
@@ -125,8 +125,8 @@ fn one_broken_manifest_does_not_hide_the_others() {
     let good = std::fs::read_to_string(path.join("factorial.toml"))
         .unwrap()
         .replace(
-            "../../experiment/factorial",
-            &path.join("../../experiment/factorial").to_string_lossy(),
+            "factorial.elf",
+            &path.join("factorial.elf").to_string_lossy(),
         );
     std::fs::write(dir.join("valid.toml"), good).unwrap();
     std::fs::write(dir.join("broken.toml"), "oops").unwrap();

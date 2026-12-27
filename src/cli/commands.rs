@@ -631,7 +631,7 @@ mod tests {
     /// "No input" is not said without where it was looked for.
     #[test]
     fn what_nothing_takes_depends_on_the_limits() {
-        let orders = concat!(env!("CARGO_MANIFEST_DIR"), "/../fulfillment/orders");
+        let orders = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/orders");
         let order = format!("order=@{orders}/mixed.bin");
         let (report, sides) = explore("checkout-raw", &["-s", &order]);
         assert_eq!(report["only_within_limits"], true);

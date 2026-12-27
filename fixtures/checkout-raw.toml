@@ -2,7 +2,7 @@ name = "checkout-raw"
 about = """
 The marked region of the order program, a VMProtect Ultra build without
 packing."""
-elf = "../../fulfillment/checkout.raw"
+elf = "checkout-raw.elf"
 sha256 = "bd7e5f598687d805cf0817baae60c2d62e1084a34ea245596dbc2e9780516a93"
 start = 0x400957
 stop = 0x400ada

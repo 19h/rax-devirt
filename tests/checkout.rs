@@ -31,7 +31,7 @@ const APPLIED: usize = 5;
 const DUE: usize = 6;
 
 fn orders() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../fulfillment/orders")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/orders")
 }
 
 fn words(path: &Path) -> Vec<u64> {
@@ -385,10 +385,9 @@ fn slices_hold_what_the_formulas_use() {
 #[test]
 #[ignore]
 fn a_new_capture_is_the_same() {
-    let lab = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fulfillment");
     let recorded = fixture("checkout-capture", &order("mixed"));
-    let input = std::fs::read(lab.join("mixed.txt")).unwrap();
-    let program = lab.join("checkout.protected");
+    let input = std::fs::read(orders().join("mixed.txt")).unwrap();
+    let program = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/checkout.protected");
     let start = recorded.manifest.start;
     // It executes 470 million instructions until then.
     let capture = Capture::new(&program, input, start, 1_000_000_000).unwrap();

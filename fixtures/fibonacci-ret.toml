@@ -4,7 +4,7 @@ The region of fibonacci.toml with one difference: the marker VMProtectBegin
 returns at once, like VMProtectEnd. As it is in the file, it first adds al to
 the byte at address n, twice. A statement about every n would then have to say
 what that store may hit. Every run is two instructions shorter."""
-elf = "../../experiment/ultra"
+elf = "fibonacci.elf"
 sha256 = "2f17e15e2833b8e8631f32d219e9e3a0ae6a0e531556f60dd2733d3c2bc2acc4"
 start = 0x400738
 stop = 0x400765

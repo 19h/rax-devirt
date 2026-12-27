@@ -2,7 +2,7 @@ name = "checkout-packed"
 about = """
 The same region from the packed build, as captured by an earlier run of RAX's
 Linux mode after the loader had finished."""
-elf = "../../fulfillment/payload/checkout.snapshot.elf"
+elf = "checkout-packed.elf"
 sha256 = "be44fc7310f777b462d7cae9a05e869a67c3b3f158b4bd445f93ea5e30ba874e"
 start = 0x400957
 stop = 0x400ada

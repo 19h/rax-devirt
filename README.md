@@ -44,18 +44,16 @@ Editing an input closes the trace until you evaluate again.
 
 `run` (alias `devirtualize`) prepares the state, follows all declared inputs,
 recovers guarded transfers, and compares **every output word** to a fresh
-checked replay. Each row below is an independent command. The first uses the
-included capture. The others need images that this repository does not include.
-Each manifest gives the path and the SHA-256 of its image. `$order` is a saved
-order of 520 bytes, `$packed` the packed executable, and `$input` its standard
-input.
+checked replay. Each row below is an independent command that uses the files in
+[fixtures](fixtures/). The one from Linux startup runs a dynamically linked
+program, so it needs an x86-64 Linux host with its libraries.
 
 | Region | Command | What to expect |
 |---|---|---|
 | [Packed checkout capture](fixtures/checkout-capture.toml) | `devirt run checkout-capture --check credit=0` | Seven outputs and a joined computation covering the declared field ranges |
 | [Fibonacci, VMProtect](fixtures/fibonacci.toml) | `devirt run fibonacci -s n=10 --check n=0 --check n=93` | A reusable loop. The entry marker accesses a byte in the first mapped page, so this setup requires `n < 4096` |
-| [Fulfillment, VMProtect](fixtures/checkout-raw.toml) | `devirt run checkout-raw -s order=@"$order" --check credit=0` | The same seven named words, with the unpacked region's own guards |
-| [Fulfillment from Linux startup](fixtures/checkout-capture.toml) | `devirt run "$packed" --layout checkout-capture --capture --stdin "$input" --check credit=0` | A new in-memory capture of the packed executable, then recovery and verification |
+| [Fulfillment, VMProtect](fixtures/checkout-raw.toml) | `devirt run checkout-raw -s order=@fixtures/orders/mixed.bin --check credit=0` | The same seven named words, with the unpacked region's own guards |
+| [Fulfillment from Linux startup](fixtures/checkout-capture.toml) | `devirt run fixtures/checkout.protected --layout checkout-capture --capture --stdin fixtures/orders/mixed.txt --check credit=0` | A new in-memory capture of the packed executable, then recovery and verification |
 | [PE VM input round](fixtures/engine-round.toml) | `devirt run engine-round -s a4=74060131 -s a5=1628757079 --check a4=74060132 --check a5=1628757080` | All 99 output words of one isolated call, including the 776-byte object. This is a large guarded computation with table lookups |
 
 Use the **same command** with one of these output options.
@@ -439,13 +437,13 @@ store the computation as a compact sequence of word operations.
 
 `devirt` shows a quick start. `devirt COMMAND --help` shows the options and
 defaults. `list` checks each TOML file and its image hash independently.
-Six of the seven fixtures need an image that is not included, and are listed
-as unavailable without it. You can run any verified fixture even if others are
-unavailable.
+All seven fixtures come with their images. You can run any verified fixture
+even if others are unavailable.
 
-For a symbolic run, try `devirt replay checkout-capture -u order --conditions 3`.
-Expect 411,827 instructions, a formula for each of the seven outputs and the
-first three path conditions. The formulas apply to this path.
+For a small symbolic run, try
+`devirt replay factorial -s n=5 -u n --conditions 3`. Expect 24 instructions,
+a result of 120 and six branch conditions, with the first three shown.
+The expression applies to this path.
 
 ### Select a fixture and set inputs
 
@@ -459,7 +457,7 @@ a TOML path directly. The ELF path is relative to that TOML file.
 - Use `-s NAME=@FILE` for a whole input in guest byte order. The size has to
   match exactly. The file path is relative to your working directory.
 - Overrides apply left to right. To patch a single field of a saved order,
-  try `-s order=@"$order" -s credit=0`.
+  try `-s order=@fixtures/orders/mixed.bin -s credit=0`.
 - On replay, `-u order` marks the entire input symbolic. The current numbers
   still select the path. Use `--conditions N` to see the first N conditions.
 - Field ranges guide the search in `explore`. Concrete runs check widths
@@ -648,10 +646,9 @@ subprocess and a JSON parser. Prefer explicit manifest paths in automation.
 
 ## Inspect an engine round
 
-The [decode example](examples/decode.rs) uses the [engine fixture](fixtures/engine-round.toml),
-whose image is not included. Each command writes one JSON report. Call indices
-start at zero. A name such as `g450` refers to the low 32 bits of RAX
-on return from primitive call 450.
+The [decode example](examples/decode.rs) uses the [engine fixture](fixtures/engine-round.toml).
+Each command writes one JSON report. Call indices start at zero. A name such as
+`g450` refers to the low 32 bits of RAX on return from primitive call 450.
 
 ```sh
 cargo build --locked --profile fast --example decode
@@ -689,9 +686,7 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --locked --example decode
 env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --locked --lib -- devirtualize::tests::export --include-ignored
 ```
 
-Tests that load a fixture whose image is not included fail without it, and so
-do those that read recorded orders. The last command also tests the ES module
-with Node.js. On a Mac,
+The last command also tests the ES module with Node.js. On a Mac,
 `cargo test --locked --test macos -- --ignored` builds small arm64 and arm64e
 programs with Xcode's compiler and captures them. Some of them run with
 `--host-access`. The optional native and capture checks in

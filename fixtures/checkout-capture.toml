@@ -1,8 +1,8 @@
 name = "checkout-capture"
 about = """
-The packed build of the order program itself, stopped by `devirt capture` where
+The packed program itself, checkout.protected, stopped by `devirt capture` where
 the marked region begins. RAX's Linux mode ran it from its first instruction
-with the text of one order as standard input. The file holds all memory of the
+with orders/mixed.txt as standard input. The file holds all memory of the
 process with the libraries of the computer it was made on. Nothing is added or
 patched, and the marker VMProtectEnd runs as it is."""
 elf = "checkout-capture.elf"

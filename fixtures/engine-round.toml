@@ -3,7 +3,7 @@ about = """
 One call of the pemvmt engine, a VM of another kind inside a Windows program.
 The two table pointers in the object are left null, as in the recorded runs, so
 the engine keeps its tables in low memory."""
-elf = "../../pemvmt/guest.elf"
+elf = "engine-round.elf"
 sha256 = "f13c60ffeb946124eabbfec66e7e3d29841ac03d0d0be677e4090e3c01b9a752"
 start = 0x14004f3d8
 stop = 0x1000000

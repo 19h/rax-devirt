@@ -5,6 +5,8 @@
 #   .cargo/config.toml   sets the target-cpu baseline that RAX expects
 #   fixtures/*.toml      fixture manifests
 #   fixtures/*.elf       guest images whose sha256 a manifest pins
+#   fixtures/*.bin       recorded outputs that the tests compare with
+#   fixtures/orders/     recorded orders (*.bin, *.txt) and their quotes (*.out)
 
 # --- Cargo and rustc -------------------------------------------------------
 target/
@@ -23,10 +25,15 @@ rustc-ice-*.txt
 
 # --- Guest images, captures and memory dumps --------------------------------
 # `devirt capture --out` writes an ELF and a manifest wherever it is told.
-# Only the images under fixtures/ belong to the record.
+# Only the images and recorded data under fixtures/ belong to the record.
 *.elf
 !/fixtures/*.elf
 *.bin
+!/fixtures/*.bin
+!/fixtures/orders/*.bin
+# Local only, must not be published. Never add these with --force.
+/fixtures/engine-round.elf
+/fixtures/engine-round.object.bin
 *.dmp
 *.dump
 *.img

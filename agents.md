@@ -266,9 +266,9 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS \
     cargo run --locked --profile fast --example replay -- fixtures/checkout-capture.toml
 ```
 
-The other six fixtures need images that are not included. The ignored native
+All seven fixtures include their images and recorded inputs. The ignored native
 comparison needs a compatible CPU and ptrace. The fresh capture comparison
-depends on the packed program and host libraries. Consult
+depends on the host libraries. Consult
 [what the tests establish](DESIGN.md#what-the-tests-establish) and report
 missing prerequisites or skipped checks explicitly.
 

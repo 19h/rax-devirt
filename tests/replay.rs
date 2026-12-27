@@ -8,12 +8,12 @@ use devirt::fixture::Fixture;
 use devirt::lockstep::Lockstep;
 use std::path::{Path, PathBuf};
 
-fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 
 fn fixture(name: &str) -> Fixture {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("fixtures/{name}.toml"));
+    let path = fixtures().join(format!("{name}.toml"));
     Fixture::load(&path).unwrap()
 }
 
@@ -111,7 +111,7 @@ fn fibonacci_with_a_symbolic_argument() {
 
 fn checkout(build: &str, order: &str, symbolic: &[&str]) -> Run {
     let mut f = fixture(build);
-    let path = |ext| repository().join(format!("fulfillment/orders/{order}.{ext}"));
+    let path = |ext| fixtures().join(format!("orders/{order}.{ext}"));
     f.set_bytes("order", &std::fs::read(path("bin")).unwrap())
         .unwrap();
     let mut run = replay(&f, symbolic);
@@ -157,7 +157,7 @@ fn engine(symbolic: &[&str]) -> Run {
     assert_eq!(run.steps, 8_045_655);
     assert_eq!(word(&output(&f, &mut run, "status")), 1);
     assert_eq!(word(&output(&f, &mut run, "word")), 0);
-    let expected = std::fs::read(repository().join("pemvmt/pair0/baseline/obj.bin")).unwrap();
+    let expected = std::fs::read(fixtures().join("engine-round.object.bin")).unwrap();
     assert_eq!(output(&f, &mut run, "object"), expected);
     run
 }
