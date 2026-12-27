@@ -1,5 +1,9 @@
 //! Recover computations from protected x86 and AArch64 code.
 //!
+//! This is the implementation supplement to the article [Devirtualization: Start
+//! from the answer](https://stack.int.mov/start-from-the-answer/), which explains
+//! the method.
+//!
 //! RAX executes the code and lifts each instruction to SMIR. This crate turns
 //! SMIR into a small closed instruction set, runs that beside RAX to check it,
 //! builds expressions from it and proves statements about them with z3.

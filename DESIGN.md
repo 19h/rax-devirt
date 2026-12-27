@@ -1,8 +1,9 @@
 # devirt: design
 
-A cleanroom reimplementation of this project's analysis in one Rust crate. RAX
-executes, decodes and lifts. z3 proves. Nothing here needs Python, iced-x86 or
-IDA at run time. What it cannot do is listed under the [limits](#known-limits).
+A cleanroom reimplementation, in one Rust crate, of the analysis in the article
+[Devirtualization: Start from the answer](https://stack.int.mov/start-from-the-answer/).
+RAX executes, decodes and lifts. z3 proves. Nothing here needs Python, iced-x86
+or IDA at run time. What it cannot do is listed under the [limits](#known-limits).
 
 RAX uses base commit `945cbb7e13c961a64ccf4802cde7c7ae8b9431da`, in the checkout
 that [Cargo.toml](Cargo.toml) names, plus the accompanying working-tree changes

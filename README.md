@@ -1,10 +1,14 @@
 # devirt
 
+**The implementation supplement to [Devirtualization: Start from the answer](https://stack.int.mov/start-from-the-answer/).**
+Read the article for the method and use this crate to
+[apply it](#from-the-article-to-this-crate).
+
 Recover a reusable program from an x86 or AArch64 region and check its outputs
 against RAX. Give `devirt run` an image and a description of the region, or use
 an existing manifest. The captured checkout below ships with its input and image.
 
-[One command](#recover-a-program-in-one-command) · [Control flow](#read-the-control-flow) · [Commands](#commands) · [Rust API](#rust-api) · [Integration](#integration) · [Design](DESIGN.md)
+[The article](#from-the-article-to-this-crate) · [One command](#recover-a-program-in-one-command) · [Control flow](#read-the-control-flow) · [Commands](#commands) · [Rust API](#rust-api) · [Integration](#integration) · [Design](DESIGN.md)
 
 ## First run
 
@@ -40,13 +44,35 @@ steps. **Result** returns to the output. To investigate a condition, choose
 **Inspect a guard** or enter a slot such as `v8` in the current transfer.
 Editing an input closes the trace until you evaluate again.
 
+## From the article to this crate
+
+[Start from the answer](https://stack.int.mov/start-from-the-answer/) records one
+run of a virtualized function, picks an output and walks back to the instructions
+that supplied it. This crate does the same for the same VMProtect programs. The
+images in [fixtures](fixtures/) have the SHA-256 that the article prints.
+
+| Section of the article | Try here |
+|---|---|
+| 7. Fibonacci: a quarter of a million instructions, nine additions | `devirt run fibonacci -s n=10 --flow` prints the loop behind the 253,841 instructions |
+| 9. A program with real arithmetic in it | `devirt slice checkout-raw -s order=@fixtures/orders/mixed.bin` shows which of the 403,518 instructions the results need |
+| 10. One path is not a program | `devirt explore checkout-raw -s order=@fixtures/orders/mixed.bin` finds an order for the other side of each decision, or reports that none exists within the limits |
+| 11. From a packed binary to something you can replay | `devirt replay checkout-capture --words` replays a captured image, and `devirt capture --help` explains how to make one |
+
+The crate is a separate, [cleanroom](DESIGN.md#rules) implementation and not the
+scripts of the article, which links to those itself. Both agree on instruction
+counts and results. Sizes of slices differ, because each tool divides the work
+in its own way. The crate also goes further than the article. It lifts through
+RAX's intermediate form, covers AArch64, compares every data access with RAX and
+exports what it recovers as a program.
+
 ## Recover a program in one command
 
 `run` (alias `devirtualize`) prepares the state, follows all declared inputs,
 recovers guarded transfers, and compares **every output word** to a fresh
 checked replay. Each row below is an independent command that uses the files in
 [fixtures](fixtures/). The one from Linux startup runs a dynamically linked
-program, so it needs an x86-64 Linux host with its libraries.
+program, so it needs an x86-64 Linux host with its libraries. The image of the
+PE VM input round is not published, so that row does not run from a clone.
 
 | Region | Command | What to expect |
 |---|---|---|
@@ -437,8 +463,9 @@ store the computation as a compact sequence of word operations.
 
 `devirt` shows a quick start. `devirt COMMAND --help` shows the options and
 defaults. `list` checks each TOML file and its image hash independently.
-All seven fixtures come with their images. You can run any verified fixture
-even if others are unavailable.
+Six of the seven fixtures come with their images. The image of `engine-round` is
+not published, so `list` reports that fixture as unavailable and exits with 1.
+You can run any verified fixture even if others are unavailable.
 
 For a small symbolic run, try
 `devirt replay factorial -s n=5 -u n --conditions 3`. Expect 24 instructions,
@@ -646,8 +673,8 @@ subprocess and a JSON parser. Prefer explicit manifest paths in automation.
 
 ## Inspect an engine round
 
-The [decode example](examples/decode.rs) uses the [engine fixture](fixtures/engine-round.toml).
-Each command writes one JSON report. Call indices start at zero. A name such as
+The [decode example](examples/decode.rs) uses the [engine fixture](fixtures/engine-round.toml),
+whose image is not published. Each command writes one JSON report. Call indices start at zero. A name such as
 `g450` refers to the low 32 bits of RAX on return from primitive call 450.
 
 ```sh
@@ -686,7 +713,8 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --locked --example decode
 env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS cargo test --locked --lib -- devirtualize::tests::export --include-ignored
 ```
 
-The last command also tests the ES module with Node.js. On a Mac,
+Tests that load the `engine-round` fixture fail without its image, which is not
+published. The last command also tests the ES module with Node.js. On a Mac,
 `cargo test --locked --test macos -- --ignored` builds small arm64 and arm64e
 programs with Xcode's compiler and captures them. Some of them run with
 `--host-access`. The optional native and capture checks in

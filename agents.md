@@ -266,11 +266,12 @@ env -u RUSTFLAGS -u CFLAGS -u CXXFLAGS \
     cargo run --locked --profile fast --example replay -- fixtures/checkout-capture.toml
 ```
 
-All seven fixtures include their images and recorded inputs. The ignored native
-comparison needs a compatible CPU and ptrace. The fresh capture comparison
-depends on the host libraries. Consult
-[what the tests establish](DESIGN.md#what-the-tests-establish) and report
-missing prerequisites or skipped checks explicitly.
+Six of the seven fixtures include their images and recorded inputs. The image and
+the recorded object of `engine-round` stay local. Never commit them. Tests that
+load that fixture fail without them. The ignored native comparison needs a
+compatible CPU and ptrace. The fresh capture comparison depends on the host
+libraries. Consult [what the tests establish](DESIGN.md#what-the-tests-establish)
+and report missing prerequisites or skipped checks explicitly.
 
 ## Evidence and handoff
 
